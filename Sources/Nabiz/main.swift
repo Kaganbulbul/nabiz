@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var item: NSStatusItem!
     let popover = NSPopover()
     var bag = Set<AnyCancellable>()
+    var window: NSWindow?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -21,6 +22,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         sampler.$samples.receive(on: RunLoop.main).sink { [weak self] _ in self?.updateTitle() }.store(in: &bag)
         prefs.$bar.receive(on: RunLoop.main).sink { [weak self] _ in DispatchQueue.main.async { self?.updateTitle() } }.store(in: &bag)
         updateTitle()
+        // Uygulama simgesine tekrar tıklanınca/Spotlight'tan açılınca paneli pencerede göster.
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.kann.nabiz.show"), object: nil, queue: .main) { [weak self] _ in self?.showWindow() }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow(); return true
+    }
+
+    /// Paneli normal bir pencerede aç (menü çubuğu doluysa da erişilebilir).
+    func showWindow() {
+        if window == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 468, height: 760),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            w.title = "Nabız"
+            w.isReleasedWhenClosed = false
+            w.contentViewController = NSHostingController(rootView: PanelView(s: sampler, prefs: prefs))
+            w.setContentSize(NSSize(width: 468, height: min(760, (NSScreen.main?.visibleFrame.height ?? 800) - 40)))
+            w.center()
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                if !(self?.popover.isShown ?? false) { self?.sampler.panelOpen = false }
+            }
+            window = w
+        }
+        sampler.panelOpen = true
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
     }
 
     /// Menü çubuğu: renkli nokta (yorgunluk) + seçilen değerler.
@@ -43,7 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    func popoverDidClose(_ notification: Notification) { sampler.panelOpen = false }
+    func popoverDidClose(_ notification: Notification) { if !(window?.isVisible ?? false) { sampler.panelOpen = false } }
 
     /// Paneli menüden sürükleyip ayrı pencere yapmaya izin ver.
     func popoverShouldDetach(_ popover: NSPopover) -> Bool { true }
