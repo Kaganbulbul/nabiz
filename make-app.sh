@@ -21,3 +21,6 @@ cat > "$APP/Contents/Info.plist" <<PL
 PL
 codesign --force -s - "$APP"
 echo "Hazır: $APP"
+# Kalıcı kopya: açılışta başlatma ~/Applications/Nabız.app'i kullanır.
+rm -rf "$HOME/Applications/Nabız.app" && cp -R "$APP" "$HOME/Applications/"
+echo "Kuruldu: ~/Applications/Nabız.app"
