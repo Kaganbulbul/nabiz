@@ -4,6 +4,7 @@ import Combine
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let sampler = Sampler()
+    let prefs = Prefs()
     var item: NSStatusItem!
     let popover = NSPopover()
     var bag = Set<AnyCancellable>()
@@ -14,20 +15,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.action = #selector(toggle)
         popover.behavior = .transient
         popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: PanelView(s: sampler))
+        popover.contentViewController = NSHostingController(rootView: PanelView(s: sampler, prefs: prefs))
+        let p = prefs
+        sampler.wants = { keys in !p.enabled.isDisjoint(with: keys.compactMap(CardKind.init(rawValue:))) }
         sampler.$samples.receive(on: RunLoop.main).sink { [weak self] _ in self?.updateTitle() }.store(in: &bag)
+        prefs.$bar.receive(on: RunLoop.main).sink { [weak self] _ in DispatchQueue.main.async { self?.updateTitle() } }.store(in: &bag)
         updateTitle()
     }
 
-    /// Menü çubuğu: renkli nokta (yorgunluk) + sıcaklık + puan.
+    /// Menü çubuğu: renkli nokta (yorgunluk) + seçilen değerler.
     func updateTitle() {
         guard let b = item.button, let l = sampler.latest else { return }
-        let lvl = Level.score(l.score)
-        let dot: NSColor = lvl == .calm ? .systemGreen : (lvl == .busy ? .systemYellow : .systemRed)
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        let s = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: dot, .font: font])
-        let temp = l.cpuTemp.map { String(format: "%.0f°", $0) } ?? "–°"
-        s.append(NSAttributedString(string: "\(temp) · \(Int(l.score))", attributes: [.font: font]))
+        let s = NSMutableAttributedString(string: "●", attributes: [.foregroundColor: Level.score(l.score).nsColor, .font: font])
+        let text = barText(sampler, prefs.bar)
+        if !prefs.bar.isEmpty { s.append(NSAttributedString(string: " " + text, attributes: [.font: font])) }
         b.attributedTitle = s
     }
 
@@ -35,33 +37,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let b = item.button else { return }
         if popover.isShown { popover.performClose(nil) }
         else {
+            sampler.panelOpen = true
             popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
         }
     }
 
+    func popoverDidClose(_ notification: Notification) { sampler.panelOpen = false }
+
     /// Paneli menüden sürükleyip ayrı pencere yapmaya izin ver.
     func popoverShouldDetach(_ popover: NSPopover) -> Bool { true }
 }
 
-// Test modu: `Nabiz --snapshot dosya.png` 20 sn ölçer, paneli PNG olarak kaydeder.
-if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
-    let path = CommandLine.arguments[i + 1]
+// Test modu: `Nabiz --snapshot dosya.png [--scenario id] [--edit]`
+// 20 sn ölçer, paneli açık + koyu PNG olarak kaydeder. Ayarları değiştirmez.
+let args = CommandLine.arguments
+if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
+    let path = args[i + 1]
     let sampler = Sampler()
+    sampler.panelOpen = true
+    let prefs = Prefs(persist: false)
+    if let j = args.firstIndex(of: "--scenario"), j + 1 < args.count, let sc = Scenario.all.first(where: { $0.id == args[j + 1] }) {
+        prefs.apply(sc)
+    }
     RunLoop.main.run(until: Date().addingTimeInterval(20))
+    render(sampler, prefs, path, edit: args.contains("--edit"))
+    exit(0)
+}
+
+func render(_ sampler: Sampler, _ prefs: Prefs, _ path: String, edit: Bool) {
     MainActor.assumeIsolated {
-    for scheme in [ColorScheme.light, .dark] {
-        let view = PanelView(s: sampler).environment(\.colorScheme, scheme)
-            .background(scheme == .dark ? Color(white: 0.15) : Color(white: 0.96))
-        let r = ImageRenderer(content: view)
-        r.scale = 2
-        if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            try? png.write(to: URL(fileURLWithPath: path.replacingOccurrences(of: ".png", with: scheme == .dark ? "-koyu.png" : ".png")))
+        for scheme in [ColorScheme.light, .dark] {
+            let view = PanelView(s: sampler, prefs: prefs, scrollable: false, editing: edit)
+                .environment(\.colorScheme, scheme)
+                .background(scheme == .dark ? Color(white: 0.15) : Color(white: 0.96))
+            let r = ImageRenderer(content: view)
+            r.scale = 2
+            if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: path.replacingOccurrences(of: ".png", with: scheme == .dark ? "-koyu.png" : ".png")))
+            }
         }
     }
-    }
-    exit(0)
 }
 
 let app = NSApplication.shared

@@ -1,17 +1,4 @@
 import SwiftUI
-import Charts
-
-extension Level {
-    var color: Color { switch self { case .calm: .green; case .busy: .yellow; case .strained: .red } }
-    var title: String { switch self { case .calm: "Rahat"; case .busy: "Çalışıyor"; case .strained: "Zorlanıyor" } }
-}
-
-func rate(_ bps: Double) -> String {
-    let units = ["B/s", "KB/s", "MB/s", "GB/s"]
-    var v = bps, i = 0
-    while v >= 1000 && i < units.count - 1 { v /= 1000; i += 1 }
-    return String(format: i == 0 ? "%.0f %@" : "%.1f %@", v, units[i])
-}
 
 enum Range: String, CaseIterable, Identifiable {
     case five = "5 dk", fifteen = "15 dk", hour = "1 sa"
@@ -19,195 +6,178 @@ enum Range: String, CaseIterable, Identifiable {
     var seconds: TimeInterval { switch self { case .five: 300; case .fifteen: 900; case .hour: 3600 } }
 }
 
+/// Menü çubuğu metni (önizleme ve gerçek çubuk aynı fonksiyonu kullanır).
+func barText(_ s: Sampler, _ fields: [BarField]) -> String {
+    guard let l = s.latest else { return "–" }
+    let parts: [String] = fields.map { f in
+        switch f {
+        case .sicaklik: return l.cpuTemp.map { String(format: "%.0f°", $0) } ?? "–°"
+        case .puan: return "\(Int(l.score))"
+        case .watt: return l.power.map { String(format: "%.0fW", $0) } ?? "–W"
+        case .cpu: return String(format: "%.0f%%", l.cpu)
+        case .gpu: return String(format: "G%.0f%%", l.gpu ?? 0)
+        case .ram: return String(format: "R%.0f%%", l.ram)
+        case .ag: return "↓" + bytes(l.netIn).replacingOccurrences(of: " ", with: "")
+        }
+    }
+    return parts.joined(separator: " · ")
+}
+
 struct PanelView: View {
     @ObservedObject var s: Sampler
+    @ObservedObject var prefs: Prefs
+    var scrollable = true
+    @State var editing = false
     @State private var range: Range = .fifteen
 
     private var window: [Sample] {
         let from = Date().addingTimeInterval(-range.seconds)
         return s.samples.filter { $0.date >= from }
     }
+    private var maxHeight: CGFloat { (NSScreen.main?.visibleFrame.height ?? 900) - 40 }
+    private let chartCards: Set<CardKind> = [.sicaklik, .yorgunluk, .gpu, .disk, .ag, .guc]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             header
-            Picker("", selection: $range) { ForEach(Range.allCases) { Text($0.rawValue).tag($0) } }
-                .pickerStyle(.segmented).labelsHidden()
-            card("Sıcaklık geçmişi", icon: "thermometer.medium") { tempChart }
-            card("Yorgunluk puanı", icon: "waveform.path.ecg") { scoreChart }
-            card("Kim yoruyor?", icon: "flame") { procList }
-            classics
+            if editing { EditView(s: s, prefs: prefs) } else { cards }
+        }
+        .padding(14)
+        .frame(width: 440)
+    }
+
+    private var header: some View {
+        let sc = Scenario.all.first { $0.id == prefs.scenario }
+        return HStack(spacing: 8) {
+            Image(systemName: "waveform.path.ecg").foregroundStyle(Level.score(s.latest?.score ?? 0).color)
+            Text("Nabız").font(.headline)
+            Text(sc.map { "· \($0.title)" } ?? "· Özel").font(.subheadline).foregroundStyle(.secondary)
+            Spacer()
+            if !editing && !prefs.visibleCards.filter(chartCards.contains).isEmpty {
+                Picker("", selection: $range) { ForEach(Range.allCases) { Text($0.rawValue).tag($0) } }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 150).controlSize(.small)
+            }
+            Button { withAnimation(.easeInOut(duration: 0.2)) { editing.toggle() } } label: {
+                Image(systemName: editing ? "checkmark.circle.fill" : "slider.horizontal.3")
+            }
+            .buttonStyle(.borderless).help(editing ? "Bitti" : "Paneli düzenle")
+        }
+    }
+
+    @ViewBuilder private var cards: some View {
+        let list = VStack(spacing: 10) {
+            ForEach(prefs.visibleCards) { k in CardView(kind: k, s: s, window: window) }
+            if prefs.visibleCards.isEmpty {
+                Text("Hiç kart seçili değil. Sağ üstteki ayar düğmesinden ekle.").font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
-                Text("Her 2 saniyede bir ölçülür · son 1 saat saklanır").font(.caption2).foregroundStyle(.secondary)
+                Text("2 sn'de bir ölçülür · son 1 saat").font(.caption2).foregroundStyle(.secondary)
                 Spacer()
                 Button("Çık") { NSApp.terminate(nil) }.controlSize(.small)
             }
         }
-        .padding(16)
-        .frame(width: 440)
+        if scrollable {
+            ScrollView { list }.frame(maxHeight: maxHeight - 60).fixedSize(horizontal: false, vertical: true)
+        } else { list }
     }
+}
 
-    // MARK: Header
+/// Düzenleme ekranı: senaryo, kartlar, menü çubuğu.
+struct EditView: View {
+    @ObservedObject var s: Sampler
+    @ObservedObject var prefs: Prefs
 
-    private var header: some View {
-        let score = s.latest?.score ?? 0
-        let lvl = Level.score(score)
-        return HStack(spacing: 16) {
-            Gauge(value: score, in: 0...100) {
-                EmptyView()
-            } currentValueLabel: {
-                Text("\(Int(score))").font(.title2.bold().monospacedDigit())
-            }
-            .gaugeStyle(.accessoryCircularCapacity)
-            .tint(lvl.color)
-            .scaleEffect(1.3)
-            .frame(width: 70, height: 70)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Mac'in şu an: \(lvl.title)").font(.headline).foregroundStyle(lvl.color)
-                HStack(spacing: 10) {
-                    chip("cpu", String(format: "%%%.0f", s.latest?.cpu ?? 0))
-                    if let t = s.latest?.cpuTemp { chip("thermometer.medium", String(format: "%.0f°", t), Level.temp(t).color) }
-                    if let p = s.latest?.power { chip("bolt.fill", String(format: "%.1f W", p)) }
-                    if let f = s.fanRPM { chip("fan", "\(Int(f)) rpm") } else { chip("fan", "Fan kapalı") }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            section("Senaryo", "Hazır bir düzen seç, sonra istediğin gibi değiştir.") {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                    ForEach(Scenario.all) { sc in
+                        let on = prefs.scenario == sc.id
+                        Button { withAnimation { prefs.apply(sc) } } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: sc.icon).font(.title3)
+                                Text(sc.title).font(.caption.bold())
+                                Text(sc.note).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity).padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(on ? Color.s1.opacity(0.18) : Color.primary.opacity(0.05)))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(on ? Color.s1 : .clear, lineWidth: 2))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
-            Spacer()
+            section("Kartlar", "Dokun: aç/kapat · oklar: sırala") {
+                VStack(spacing: 4) {
+                    ForEach(prefs.order) { k in
+                        let on = prefs.enabled.contains(k)
+                        HStack(spacing: 8) {
+                            Button { withAnimation { prefs.toggle(k) } } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? Color.s1 : .secondary)
+                                    Image(systemName: k.icon).frame(width: 18)
+                                    Text(k.title).font(.callout)
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            if on {
+                                Button { withAnimation { prefs.move(k, by: -1) } } label: { Image(systemName: "chevron.up") }.buttonStyle(.borderless)
+                                Button { withAnimation { prefs.move(k, by: 1) } } label: { Image(systemName: "chevron.down") }.buttonStyle(.borderless)
+                            }
+                        }
+                        .padding(.vertical, 4).padding(.horizontal, 8)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.primary.opacity(0.06) : .clear))
+                        .opacity(on ? 1 : 0.6)
+                    }
+                }
+            }
+            section("Menü çubuğu", "Üstteki barda ne görünsün?") {
+                // Canlı önizleme
+                HStack(spacing: 6) {
+                    Circle().fill(Level.score(s.latest?.score ?? 0).color).frame(width: 8, height: 8)
+                    Text(barText(s, prefs.bar)).font(.system(size: 12, weight: .medium).monospacedDigit())
+                }
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                FlowChips(items: BarField.allCases, isOn: { prefs.bar.contains($0) }, title: \.title) { f in withAnimation { prefs.toggle(f) } }
+            }
         }
     }
 
-    private func chip(_ icon: String, _ text: String, _ color: Color = .primary) -> some View {
-        Label(text, systemImage: icon).font(.caption.monospacedDigit()).foregroundStyle(color).labelStyle(.titleAndIcon)
-    }
-
-    private func card<C: View>(_ title: String, icon: String, @ViewBuilder _ content: () -> C) -> some View {
+    private func section<C: View>(_ title: String, _ hint: String, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: icon).font(.subheadline.bold())
+            HStack(alignment: .firstTextBaseline) {
+                Text(title).font(.subheadline.bold())
+                Text(hint).font(.caption2).foregroundStyle(.secondary)
+            }
             content()
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
     }
+}
 
-    // MARK: Charts
-
-    private var tempChart: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Chart {
-                RectangleMark(yStart: .value("", 90), yEnd: .value("", 110)).foregroundStyle(.red.opacity(0.08))
-                RectangleMark(yStart: .value("", 70), yEnd: .value("", 90)).foregroundStyle(.yellow.opacity(0.08))
-                ForEach(window) { x in
-                    if let t = x.cpuTemp {
-                        LineMark(x: .value("Zaman", x.date), y: .value("°C", t), series: .value("", "İşlemci"))
-                            .foregroundStyle(by: .value("Sensör", "İşlemci"))
+/// Seçilebilir etiketler (iki satıra sarılır).
+struct FlowChips<T: Identifiable & Hashable>: View {
+    let items: [T]
+    let isOn: (T) -> Bool
+    let title: KeyPath<T, String>
+    let tap: (T) -> Void
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 6)], alignment: .leading, spacing: 6) {
+            ForEach(items) { it in
+                let on = isOn(it)
+                Button { tap(it) } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: on ? "checkmark" : "plus").font(.caption2.bold())
+                        Text(it[keyPath: title]).font(.caption)
                     }
-                    if let g = x.gpuTemp {
-                        LineMark(x: .value("Zaman", x.date), y: .value("°C", g), series: .value("", "Ekran kartı"))
-                            .foregroundStyle(by: .value("Sensör", "Ekran kartı"))
-                    }
+                    .padding(.horizontal, 8).padding(.vertical, 5).frame(maxWidth: .infinity)
+                    .background(Capsule().fill(on ? Color.s1.opacity(0.2) : Color.primary.opacity(0.05)))
+                    .overlay(Capsule().stroke(on ? Color.s1 : .clear, lineWidth: 1.5))
                 }
-            }
-            .chartForegroundStyleScale(["İşlemci": Color.orange, "Ekran kartı": Color.purple])
-            .chartYScale(domain: 20...110)
-            .chartYAxis { AxisMarks(values: [30, 50, 70, 90]) { v in AxisGridLine(); AxisValueLabel { Text("\(v.as(Int.self) ?? 0)°") } } }
-            .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) { _ in AxisValueLabel(format: .dateTime.hour().minute()) } }
-            .frame(height: 120)
-            HStack(spacing: 12) {
-                ForEach(s.temps, id: \.0) { name, t in
-                    VStack(spacing: 0) {
-                        Text(String(format: "%.0f°", t)).font(.callout.bold().monospacedDigit()).foregroundStyle(Level.temp(t).color)
-                        Text(name).font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
+                .buttonStyle(.plain)
             }
         }
-    }
-
-    private var scoreChart: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Chart(window) { x in
-                AreaMark(x: .value("Zaman", x.date), y: .value("Puan", x.score))
-                    .foregroundStyle(LinearGradient(colors: [.green.opacity(0.5), .yellow.opacity(0.5), .red.opacity(0.6)], startPoint: .bottom, endPoint: .top))
-                LineMark(x: .value("Zaman", x.date), y: .value("Puan", x.score)).foregroundStyle(Level.score(x.score).color)
-            }
-            .chartYScale(domain: 0...100)
-            .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) { _ in AxisValueLabel(format: .dateTime.hour().minute()) } }
-            .frame(height: 70)
-            Text("0–40 rahat · 40–70 çalışıyor · 70+ zorlanıyor. Puan = işlemci yükü %40 + sıcaklık %40 + güç %20.")
-                .font(.caption2).foregroundStyle(.secondary)
-        }
-    }
-
-    private var procList: some View {
-        let maxCPU = max(100, s.procs.map(\.cpu).max() ?? 100)
-        return VStack(spacing: 5) {
-            ForEach(s.procs.prefix(6)) { p in
-                HStack(spacing: 8) {
-                    Text(p.name).font(.caption).lineLimit(1).frame(width: 140, alignment: .leading)
-                    GeometryReader { g in
-                        Capsule().fill(Level.score(p.cpu).color.opacity(0.8))
-                            .frame(width: max(3, g.size.width * p.cpu / maxCPU))
-                    }
-                    .frame(height: 8)
-                    Text(String(format: "%%%.0f", p.cpu)).font(.caption.monospacedDigit()).frame(width: 40, alignment: .trailing)
-                    Text(p.memMB >= 1024 ? String(format: "%.1f GB", p.memMB / 1024) : String(format: "%.0f MB", p.memMB))
-                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).frame(width: 50, alignment: .trailing)
-                }
-            }
-        }
-    }
-
-    // MARK: Classics
-
-    private var classics: some View {
-        let l = s.latest
-        return Grid(horizontalSpacing: 10, verticalSpacing: 10) {
-            GridRow {
-                mini("RAM", "memorychip", value: String(format: "%.1f / %.0f GB", s.ramUsedGB, s.ramTotalGB),
-                     fraction: (l?.ram ?? 0) / 100,
-                     color: s.pressure >= 4 ? .red : (s.pressure >= 2 ? .yellow : .green),
-                     note: s.pressure >= 4 ? "Bellek baskısı kritik" : (s.pressure >= 2 ? "Bellek baskısı var" : "Bellek rahat") + (s.swapGB > 0.1 ? String(format: " · takas %.1f GB", s.swapGB) : ""))
-                mini("Disk", "internaldrive", value: String(format: "%.0f GB boş", s.diskFreeGB),
-                     fraction: s.diskTotalGB > 0 ? 1 - s.diskFreeGB / s.diskTotalGB : 0,
-                     color: s.diskFreeGB < 20 ? .red : (s.diskFreeGB < 50 ? .yellow : .green),
-                     note: "Okuma \(rate(l?.diskRead ?? 0)) · Yazma \(rate(l?.diskWrite ?? 0))")
-            }
-            GridRow {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Ağ", systemImage: "network").font(.caption.bold())
-                    Text("↓ \(rate(l?.netIn ?? 0))").font(.callout.monospacedDigit())
-                    Text("↑ \(rate(l?.netOut ?? 0))").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                    Chart(window.suffix(150)) { x in
-                        LineMark(x: .value("", x.date), y: .value("", x.netIn)).foregroundStyle(.blue)
-                    }
-                    .chartXAxis(.hidden).chartYAxis(.hidden).frame(height: 22)
-                }
-                .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
-                let b = s.battery
-                mini("Pil", b.charging ? "battery.100percent.bolt" : "battery.75percent", value: "%\(b.percent)" + (b.charging ? " · şarj oluyor" : (b.onAC ? " · prizde" : "")),
-                     fraction: Double(b.percent) / 100,
-                     color: b.percent < 20 ? .red : (b.percent < 40 ? .yellow : .green),
-                     note: [b.health.map { "Sağlık %\($0)" }, b.cycles.map { "\($0) döngü" },
-                            b.minutesLeft.map { "~\($0 / 60) sa \($0 % 60) dk (macOS tahmini)" }].compactMap { $0 }.joined(separator: " · "))
-            }
-        }
-    }
-
-    private func mini(_ title: String, _ icon: String, value: String, fraction: Double, color: Color, note: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label(title, systemImage: icon).font(.caption.bold())
-            Text(value).font(.callout.monospacedDigit())
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.primary.opacity(0.12))
-                    Capsule().fill(color).frame(width: g.size.width * min(1, max(0, fraction)))
-                }
-            }
-            .frame(height: 6)
-            Text(note).font(.caption2).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
     }
 }

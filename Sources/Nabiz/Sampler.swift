@@ -2,7 +2,11 @@ import Foundation
 import Darwin
 import IOKit
 import IOKit.ps
+import Network
+import AppKit
 import Sensors
+
+// MARK: - Veri tipleri
 
 struct Sample: Identifiable {
     let id = UUID()
@@ -10,7 +14,8 @@ struct Sample: Identifiable {
     let cpu: Double        // 0-100
     let cpuTemp: Double?   // °C
     let gpuTemp: Double?
-    let power: Double?     // W
+    let gpu: Double?       // 0-100
+    let power: Double?     // W (tüm sistem)
     let ram: Double        // 0-100
     let netIn: Double      // bytes/s
     let netOut: Double
@@ -26,20 +31,64 @@ struct ProcInfo: Identifiable {
     let memMB: Double
 }
 
+struct ProcRate: Identifiable {
+    let id: String
+    let name: String
+    let a: Double // gelen / okuma (B/s)
+    let b: Double // giden / yazma (B/s)
+}
+
+struct Core: Identifiable {
+    let id: Int
+    let efficiency: Bool
+    let usage: Double
+}
+
+struct MemBreakdown {
+    var app = 0.0, wired = 0.0, compressed = 0.0, cache = 0.0, free = 0.0 // GB
+    var used: Double { app + wired + compressed }
+}
+
+struct Volume: Identifiable {
+    let id: URL
+    let name: String
+    let freeGB: Double
+    let totalGB: Double
+    let ejectable: Bool
+}
+
+struct Fan: Identifiable {
+    let id: Int
+    let rpm: Double
+    let min: Double
+    let max: Double
+}
+
+struct BTDevice: Identifiable {
+    let id: String
+    let percent: Int
+}
+
 struct BatteryInfo {
+    var present = false
     var percent: Int = 0
     var charging = false
     var onAC = false
     var minutesLeft: Int? = nil
+    var minutesToFull: Int? = nil
     var cycles: Int? = nil
     var health: Int? = nil    // %
+    var condition: String? = nil
     var temp: Double? = nil
+    var watts: Double? = nil  // + şarj oluyor, - boşalıyor
+    var adapterW: Int? = nil
 }
 
 enum Level {
     case calm, busy, strained
     static func score(_ s: Double) -> Level { s < 40 ? .calm : (s < 70 ? .busy : .strained) }
     static func temp(_ t: Double?) -> Level { guard let t else { return .calm }; return t < 70 ? .calm : (t < 90 ? .busy : .strained) }
+    static func percent(_ p: Double) -> Level { p < 60 ? .calm : (p < 85 ? .busy : .strained) }
 }
 
 /// Mac'in yorgunluk puanı: CPU yükü, sıcaklık ve güç çekişinin ağırlıklı ortalaması.
@@ -50,34 +99,72 @@ func fatigueScore(cpu: Double, temp: Double?, power: Double?) -> Double {
     return clamp(0.4 * cpu + 0.4 * t + 0.2 * p)
 }
 
+// MARK: - Toplayıcı
+
 final class Sampler: ObservableObject {
     static let interval: TimeInterval = 2
     static let maxSamples = 1800 // 1 saat
 
     @Published var samples: [Sample] = []
     @Published var procs: [ProcInfo] = []
+    @Published var memProcs: [ProcInfo] = []
+    @Published var diskProcs: [ProcRate] = []
+    @Published var netProcs: [ProcRate] = []
+    @Published var cores: [Core] = []
+    @Published var cpuUser = 0.0
+    @Published var cpuSystem = 0.0
+    @Published var load: (Double, Double, Double) = (0, 0, 0)
+    @Published var bootDate: Date? = nil
     @Published var battery = BatteryInfo()
     @Published var temps: [(String, Double)] = []
-    @Published var ramUsedGB: Double = 0
+    @Published var mem = MemBreakdown()
     @Published var ramTotalGB: Double = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
     @Published var swapGB: Double = 0
     @Published var pressure: Int = 1 // 1 normal, 2 uyarı, 4 kritik
-    @Published var diskFreeGB: Double = 0
-    @Published var diskTotalGB: Double = 0
-    @Published var fanRPM: Double? = nil
+    @Published var volumes: [Volume] = []
+    @Published var fans: [Fan] = []
+    @Published var bluetooth: [BTDevice] = []
+    @Published var online = true
+    @Published var linkType = "–"
+    @Published var localIP = "–"
+    @Published var totalIn: Double = 0
+    @Published var totalOut: Double = 0
+
+    /// Panel açıkken pahalı ölçümler (süreç listeleri, nettop) çalışır.
+    var panelOpen = false { didSet { if panelOpen && !oldValue { refreshHeavy(force: true) } } }
+    /// Hangi kartlar açık: pahalı ölçüm yalnız gerekiyorsa yapılır.
+    var wants: (Set<String>) -> Bool = { _ in true }
 
     var latest: Sample? { samples.last }
+    var rootDiskFree: Double { volumes.first(where: { $0.id.path == "/" })?.freeGB ?? 0 }
 
-    private var prevTicks: (UInt64, UInt64)?
+    private var prevCores: [(UInt64, UInt64, UInt64)] = [] // user, system, total
     private var prevNet: (UInt64, UInt64, Date)?
     private var prevDisk: (UInt64, UInt64, Date)?
+    private var prevProcIO: [Int32: (UInt64, UInt64)] = [:]
+    private var prevProcIODate: Date?
     private var timer: Timer?
     private var tick = 0
+    private var lastHeavy = Date.distantPast
+    private var lastNettop = Date.distantPast
+    private var nettopRunning = false
+    private let pathMonitor = NWPathMonitor()
+    private let eCount: Int = {
+        var v: Int32 = 0; var s = MemoryLayout<Int32>.size
+        return sysctlbyname("hw.perflevel1.logicalcpu", &v, &s, nil, 0) == 0 ? Int(v) : 0
+    }()
     private let cpuKeys = ["Tp01", "Tp05", "Tp09", "Tp0D", "Tp0V", "Tp0Y", "Tp0b", "Tp0e", "Tp0f", "Tp0j"]
     private let gpuKeys = ["Tg0G", "Tg0H", "Tg1U", "Tg1k", "Tg0K", "Tg0L", "Tg0d", "Tg0e", "Tg0j", "Tg0f"]
 
     init() {
         _ = nabiz_smc_open()
+        var tv = timeval(); var s = MemoryLayout<timeval>.size
+        if sysctlbyname("kern.boottime", &tv, &s, nil, 0) == 0 { bootDate = Date(timeIntervalSince1970: TimeInterval(tv.tv_sec)) }
+        pathMonitor.pathUpdateHandler = { [weak self] p in
+            let type = p.usesInterfaceType(.wifi) ? "Wi-Fi" : (p.usesInterfaceType(.wiredEthernet) ? "Ethernet" : (p.usesInterfaceType(.cellular) ? "Hücresel" : "–"))
+            DispatchQueue.main.async { self?.online = p.status == .satisfied; self?.linkType = type }
+        }
+        pathMonitor.start(queue: .global(qos: .utility))
         sample()
         timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in self?.sample() }
     }
@@ -92,6 +179,7 @@ final class Sampler: ObservableObject {
         let (inR, outR) = netRates()
         let (rR, wR) = diskRates()
         let ram = memory()
+        let gpu = gpuUsage()
 
         var t: [(String, Double)] = []
         if let cpuT { t.append(("İşlemci", cpuT)) }
@@ -99,19 +187,38 @@ final class Sampler: ObservableObject {
         if let ssd = average(hid.filter { $0.0.contains("NAND") }.map(\.1)) { t.append(("SSD", ssd)) }
         if let bat = average(hid.filter { $0.0.contains("battery") }.map(\.1)) { t.append(("Pil", bat)) }
         temps = t
-        fanRPM = valid(nabiz_smc_read("F0Ac"), 0, 10000)
+        readFans()
 
-        let s = Sample(date: Date(), cpu: cpu, cpuTemp: cpuT, gpuTemp: gpuT, power: pw, ram: ram,
+        let s = Sample(date: Date(), cpu: cpu, cpuTemp: cpuT, gpuTemp: gpuT, gpu: gpu, power: pw, ram: ram,
                        netIn: inR, netOut: outR, diskRead: rR, diskWrite: wR,
                        score: fatigueScore(cpu: cpu, temp: cpuT, power: pw))
         samples.append(s)
         if samples.count > Self.maxSamples { samples.removeFirst(samples.count - Self.maxSamples) }
 
-        if tick % 2 == 1 { topProcesses() }
-        if tick % 15 == 1 { batteryInfo(); diskSpace() }
+        var la = [Double](repeating: 0, count: 3)
+        if getloadavg(&la, 3) == 3 { load = (la[0], la[1], la[2]) }
+        if tick % 5 == 1 { batteryInfo() }
+        if tick % 15 == 1 { diskSpace(); localAddress() }
+        if tick % 15 == 2 { bluetoothDevices() }
+        refreshHeavy(force: false)
     }
 
-    // MARK: - Helpers
+    /// Süreç listeleri: panel açıkken 4 sn'de bir, nettop 10 sn'de bir.
+    private func refreshHeavy(force: Bool) {
+        guard panelOpen else { return }
+        let now = Date()
+        if force || now.timeIntervalSince(lastHeavy) >= 4 {
+            lastHeavy = now
+            if wants(["kimYoruyor", "bellek"]) { topProcesses() }
+            if wants(["disk"]) { diskProcesses() }
+        }
+        if wants(["ag"]) && !nettopRunning && (force || now.timeIntervalSince(lastNettop) >= 10) {
+            lastNettop = now
+            networkProcesses()
+        }
+    }
+
+    // MARK: - Yardımcılar
 
     private func valid(_ v: Double, _ lo: Double, _ hi: Double) -> Double? { v.isNaN || v <= lo || v > hi ? nil : v }
     private func average(_ a: [Double]) -> Double? {
@@ -130,23 +237,50 @@ final class Sampler: ObservableObject {
         }
     }
 
+    private func readFans() {
+        let n = Int(valid(nabiz_smc_read("FNum"), -1, 8) ?? 0)
+        fans = (0..<n).map { i in
+            Fan(id: i, rpm: max(0, nabiz_smc_read("F\(i)Ac").nanTo0),
+                min: nabiz_smc_read("F\(i)Mn").nanTo0, max: nabiz_smc_read("F\(i)Mx").nanTo0)
+        }
+    }
+
     private func cpuUsage() -> Double {
         var info: processor_info_array_t?
         var count: mach_msg_type_number_t = 0
         var ncpu: natural_t = 0
         guard host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &info, &count) == KERN_SUCCESS, let info else { return 0 }
-        var busy: UInt64 = 0, total: UInt64 = 0
+        var now: [(UInt64, UInt64, UInt64)] = []
         for i in 0..<Int(ncpu) {
             let b = Int(CPU_STATE_MAX) * i
-            let user = UInt64(info[b + Int(CPU_STATE_USER)]), sys = UInt64(info[b + Int(CPU_STATE_SYSTEM)])
-            let nice = UInt64(info[b + Int(CPU_STATE_NICE)]), idle = UInt64(info[b + Int(CPU_STATE_IDLE)])
-            busy += user + sys + nice
-            total += user + sys + nice + idle
+            let user = UInt64(info[b + Int(CPU_STATE_USER)]) + UInt64(info[b + Int(CPU_STATE_NICE)])
+            let sys = UInt64(info[b + Int(CPU_STATE_SYSTEM)]), idle = UInt64(info[b + Int(CPU_STATE_IDLE)])
+            now.append((user, sys, user + sys + idle))
         }
         vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), vm_size_t(Int(count) * MemoryLayout<integer_t>.stride))
-        defer { prevTicks = (busy, total) }
-        guard let p = prevTicks, total > p.1 else { return 0 }
-        return Double(busy - p.0) / Double(total - p.1) * 100
+        defer { prevCores = now }
+        guard prevCores.count == now.count else { return 0 }
+        var cs: [Core] = []
+        var dU: UInt64 = 0, dS: UInt64 = 0, dT: UInt64 = 0
+        for (i, (c, p)) in zip(now, prevCores).enumerated() {
+            let u = c.0 &- p.0, s = c.1 &- p.1, t = c.2 &- p.2
+            dU += u; dS += s; dT += t
+            cs.append(Core(id: i, efficiency: i < eCount, usage: t > 0 ? Double(u + s) / Double(t) * 100 : 0))
+        }
+        cores = cs
+        guard dT > 0 else { return 0 }
+        cpuUser = Double(dU) / Double(dT) * 100
+        cpuSystem = Double(dS) / Double(dT) * 100
+        return cpuUser + cpuSystem
+    }
+
+    private func gpuUsage() -> Double? {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"))
+        guard svc != 0 else { return nil }
+        defer { IOObjectRelease(svc) }
+        guard let stats = IORegistryEntryCreateCFProperty(svc, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any],
+              let u = stats["Device Utilization %"] as? Int else { return nil }
+        return Double(u)
     }
 
     private func memory() -> Double {
@@ -156,15 +290,20 @@ final class Sampler: ObservableObject {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count) }
         }
         guard r == KERN_SUCCESS else { return 0 }
-        let page = Double(vm_kernel_page_size)
-        let used = (Double(stats.active_count) + Double(stats.wire_count) + Double(stats.compressor_page_count)) * page
-        ramUsedGB = used / 1_073_741_824
+        let gb = Double(vm_kernel_page_size) / 1_073_741_824
+        var m = MemBreakdown()
+        m.app = Double(stats.internal_page_count &- stats.purgeable_count) * gb
+        m.wired = Double(stats.wire_count) * gb
+        m.compressed = Double(stats.compressor_page_count) * gb
+        m.cache = Double(stats.external_page_count + stats.purgeable_count) * gb
+        m.free = max(0, ramTotalGB - m.app - m.wired - m.compressed - m.cache)
+        mem = m
 
         var level: Int32 = 1; var sz = MemoryLayout<Int32>.size
         if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &sz, nil, 0) == 0 { pressure = Int(level) }
         var swap = xsw_usage(); var ssz = MemoryLayout<xsw_usage>.size
         if sysctlbyname("vm.swapusage", &swap, &ssz, nil, 0) == 0 { swapGB = Double(swap.xsu_used) / 1_073_741_824 }
-        return min(100, ramUsedGB / ramTotalGB * 100)
+        return min(100, m.used / ramTotalGB * 100)
     }
 
     private func netRates() -> (Double, Double) {
@@ -186,7 +325,28 @@ final class Sampler: ObservableObject {
         guard let pr = prevNet else { return (0, 0) }
         let dt = now.timeIntervalSince(pr.2)
         guard dt > 0, inB >= pr.0, outB >= pr.1 else { return (0, 0) } // sayaç sarması
-        return (Double(inB - pr.0) / dt, Double(outB - pr.1) / dt)
+        let i = Double(inB - pr.0), o = Double(outB - pr.1)
+        totalIn += i; totalOut += o
+        return (i / dt, o / dt)
+    }
+
+    private func localAddress() {
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return }
+        defer { freeifaddrs(ifap) }
+        var p: UnsafeMutablePointer<ifaddrs>? = first
+        var found = "–"
+        while let a = p {
+            let name = String(cString: a.pointee.ifa_name)
+            if name.hasPrefix("en"), let sa = a.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    found = String(cString: host); break
+                }
+            }
+            p = a.pointee.ifa_next
+        }
+        localIP = found
     }
 
     private func diskRates() -> (Double, Double) {
@@ -212,10 +372,14 @@ final class Sampler: ObservableObject {
     }
 
     private func diskSpace() {
-        let url = URL(fileURLWithPath: "/")
-        if let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey]) {
-            diskFreeGB = Double(v.volumeAvailableCapacityForImportantUsage ?? 0) / 1_000_000_000
-            diskTotalGB = Double(v.volumeTotalCapacity ?? 0) / 1_000_000_000
+        let keys: [URLResourceKey] = [.volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeIsEjectableKey, .volumeIsBrowsableKey]
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+        volumes = urls.compactMap { u in
+            guard let v = try? u.resourceValues(forKeys: Set(keys)), v.volumeIsBrowsable ?? true,
+                  let total = v.volumeTotalCapacity, total > 0 else { return nil }
+            let free = Double(v.volumeAvailableCapacityForImportantUsage ?? 0) / 1_000_000_000
+            return Volume(id: u, name: u.path == "/" ? "Macintosh HD" : (v.volumeName ?? u.lastPathComponent),
+                          freeGB: free, totalGB: Double(total) / 1_000_000_000, ejectable: v.volumeIsEjectable ?? false)
         }
     }
 
@@ -225,43 +389,172 @@ final class Sampler: ObservableObject {
            let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] {
             for ps in list {
                 guard let d = IOPSGetPowerSourceDescription(blob, ps)?.takeUnretainedValue() as? [String: Any] else { continue }
+                b.present = true
                 b.percent = d[kIOPSCurrentCapacityKey] as? Int ?? 0
                 b.charging = d[kIOPSIsChargingKey] as? Bool ?? false
                 b.onAC = (d[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
                 if let m = d[kIOPSTimeToEmptyKey] as? Int, m > 0, !b.onAC { b.minutesLeft = m }
+                if let m = d[kIOPSTimeToFullChargeKey] as? Int, m > 0, b.charging { b.minutesToFull = m }
             }
         }
         let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         if svc != 0 {
-            func prop(_ k: String) -> Int? { IORegistryEntryCreateCFProperty(svc, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int }
-            b.cycles = prop("CycleCount")
-            if let maxC = prop("AppleRawMaxCapacity"), let design = prop("DesignCapacity"), design > 0 {
+            func prop(_ k: String) -> Any? { IORegistryEntryCreateCFProperty(svc, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() }
+            func int(_ k: String) -> Int? { (prop(k) as? NSNumber)?.intValue }
+            b.cycles = int("CycleCount")
+            if let maxC = int("NominalChargeCapacity"), let design = int("DesignCapacity"), design > 0 {
                 b.health = min(100, Int((Double(maxC) / Double(design) * 100).rounded()))
             }
-            if let t = prop("Temperature") { b.temp = Double(t) / 100 }
+            if let t = int("Temperature") { b.temp = Double(t) / 100 }
+            if let v = (prop("Voltage") as? NSNumber)?.int64Value, let a = (prop("InstantAmperage") as? NSNumber)?.uint64Value {
+                b.watts = Double(v) * Double(Int64(bitPattern: a)) / 1_000_000
+            }
+            if let ad = prop("AdapterDetails") as? [String: Any], let w = (ad["Watts"] as? NSNumber)?.intValue, w > 0 { b.adapterW = w }
             IOObjectRelease(svc)
         }
+        // macOS'un kendi raporu (Sistem Bilgisi ile aynı sayı) varsa onu kullan.
+        if let h = sysHealth { b.health = h }
+        b.condition = sysCondition
         battery = b
+        if Date().timeIntervalSince(lastSysReport) > 600 { lastSysReport = Date(); systemBatteryReport() }
     }
+
+    private var sysHealth: Int?
+    private var sysCondition: String?
+    private var lastSysReport = Date.distantPast
+
+    private func systemBatteryReport() {
+        DispatchQueue.global(qos: .background).async { [weak self] in
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+            task.arguments = ["SPPowerDataType"]
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = FileHandle.nullDevice
+            guard (try? task.run()) != nil else { return }
+            let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            task.waitUntilExit()
+            var health: Int?, cond: String?
+            for line in text.split(separator: "\n") {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("Maximum Capacity:") { health = Int(t.filter(\.isNumber)) }
+                if t.hasPrefix("Condition:") {
+                    let v = t.replacingOccurrences(of: "Condition:", with: "").trimmingCharacters(in: .whitespaces)
+                    cond = ["Normal": "Normal", "Service Recommended": "Servis önerilir"][v] ?? v
+                }
+            }
+            DispatchQueue.main.async {
+                self?.sysHealth = health; self?.sysCondition = cond
+                if let health { self?.battery.health = health }
+                self?.battery.condition = cond
+            }
+        }
+    }
+
+    private func bluetoothDevices() {
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleDeviceManagementHIDEventService"), &iter) == KERN_SUCCESS else { return }
+        defer { IOObjectRelease(iter) }
+        var list: [BTDevice] = []
+        var svc = IOIteratorNext(iter)
+        while svc != 0 {
+            func prop(_ k: String) -> Any? { IORegistryEntryCreateCFProperty(svc, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() }
+            if let pct = (prop("BatteryPercent") as? NSNumber)?.intValue, let name = prop("Product") as? String,
+               !list.contains(where: { $0.id == name }) {
+                list.append(BTDevice(id: name, percent: pct))
+            }
+            IOObjectRelease(svc)
+            svc = IOIteratorNext(iter)
+        }
+        bluetooth = list
+    }
+
+    // MARK: - Süreçler (yalnız panel açıkken)
 
     private func topProcesses() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/bin/ps")
-            task.arguments = ["-Aceo", "pid=,pcpu=,rss=,comm=", "-r"]
+            task.arguments = ["-Aceo", "pid=,pcpu=,rss=,comm="]
             let pipe = Pipe()
             task.standardOutput = pipe
             task.standardError = FileHandle.nullDevice
             guard (try? task.run()) != nil else { return }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
-            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n").prefix(7)
-            let list: [ProcInfo] = lines.compactMap { line in
+            let all: [ProcInfo] = String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { line in
                 let parts = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
                 guard parts.count == 4, let pid = Int(parts[0]), let c = Double(parts[1]), let rss = Double(parts[2]) else { return nil }
                 return ProcInfo(id: pid, name: String(parts[3]), cpu: c, memMB: rss / 1024)
             }
-            DispatchQueue.main.async { self?.procs = list }
+            let byCPU = Array(all.sorted { $0.cpu > $1.cpu }.prefix(7))
+            let byMem = Array(all.sorted { $0.memMB > $1.memMB }.prefix(7))
+            DispatchQueue.main.async { self?.procs = byCPU; self?.memProcs = byMem }
         }
     }
+
+    private func diskProcesses() {
+        var pids = [Int32](repeating: 0, count: 4096)
+        let n = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<Int32>.size)))
+        guard n > 0 else { return }
+        let now = Date()
+        var cur: [Int32: (UInt64, UInt64)] = [:]
+        var rates: [ProcRate] = []
+        let dt = prevProcIODate.map { now.timeIntervalSince($0) } ?? 0
+        for pid in pids.prefix(n) where pid > 0 {
+            var info = rusage_info_v2()
+            let ok = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V2, $0) }
+            }
+            guard ok == 0 else { continue }
+            cur[pid] = (info.ri_diskio_bytesread, info.ri_diskio_byteswritten)
+            if dt > 0, let p = prevProcIO[pid], info.ri_diskio_bytesread >= p.0, info.ri_diskio_byteswritten >= p.1 {
+                let r = Double(info.ri_diskio_bytesread - p.0) / dt, w = Double(info.ri_diskio_byteswritten - p.1) / dt
+                if r + w > 1024 {
+                    var buf = [CChar](repeating: 0, count: 256)
+                    proc_name(pid, &buf, 256)
+                    rates.append(ProcRate(id: "\(pid)", name: String(cString: buf), a: r, b: w))
+                }
+            }
+        }
+        prevProcIO = cur
+        prevProcIODate = now
+        diskProcs = Array(rates.sorted { $0.a + $0.b > $1.a + $1.b }.prefix(5))
+    }
+
+    private func networkProcesses() {
+        nettopRunning = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+            task.arguments = ["-P", "-L", "2", "-d", "-J", "bytes_in,bytes_out", "-x"]
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = FileHandle.nullDevice
+            guard (try? task.run()) != nil else { DispatchQueue.main.async { self?.nettopRunning = false }; return }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+            // İkinci blok = son 1 sn'deki fark.
+            let lastHeader = lines.lastIndex { $0.hasPrefix(",bytes_in") } ?? -1
+            let list: [ProcRate] = lines.suffix(from: lastHeader + 1).compactMap { line in
+                let f = line.split(separator: ",", omittingEmptySubsequences: false)
+                guard f.count >= 3, let i = Double(f[1]), let o = Double(f[2]), i + o > 0 else { return nil }
+                let full = String(f[0])
+                let name = full.range(of: ".", options: .backwards).map { String(full[..<$0.lowerBound]) } ?? full
+                return ProcRate(id: full, name: name, a: i, b: o)
+            }
+            let top = Array(list.sorted { $0.a + $0.b > $1.a + $1.b }.prefix(5))
+            DispatchQueue.main.async { self?.netProcs = top; self?.nettopRunning = false }
+        }
+    }
+
+    func eject(_ v: Volume) {
+        try? NSWorkspace.shared.unmountAndEjectDevice(at: v.id)
+        diskSpace()
+    }
+}
+
+private extension Double {
+    var nanTo0: Double { isNaN ? 0 : self }
 }
