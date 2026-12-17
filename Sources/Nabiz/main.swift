@@ -11,7 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var window: NSWindow?
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Çentiğin arkasında kalmasın: ilk açılışta saate yakın (sağdan ~180 px) yerleştir.
+        let posKey = "NSStatusItem Preferred Position nabiz"
+        if UserDefaults.standard.object(forKey: posKey) == nil { UserDefaults.standard.set(180, forKey: posKey) }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = "nabiz"
         item.button?.target = self
         item.button?.action = #selector(toggle)
         popover.behavior = .transient
