@@ -173,8 +173,12 @@ final class Sampler: ObservableObject {
         tick += 1
         let cpu = cpuUsage()
         let hid = hidTemps()
-        let cpuT = smcAverage(cpuKeys) ?? average(hid.filter { $0.0.contains("tdie") }.map(\.1))
-        let gpuT = smcAverage(gpuKeys)
+        // Ham çip sıcaklığı saniyeler içinde 10-15° oynar; ekrana ~10 sn'lik yumuşatılmış değer gider.
+        let cpuRaw = smcAverage(cpuKeys) ?? average(hid.filter { $0.0.contains("tdie") }.map(\.1))
+        let gpuRaw = smcAverage(gpuKeys)
+        let cpuT = smooth(&cpuSmooth, cpuRaw)
+        let gpuT = smooth(&gpuSmooth, gpuRaw)
+        rawCPUTemp = cpuRaw
         let pw = valid(nabiz_smc_read("PSTR"), 0, 300)
         let (inR, outR) = netRates()
         let (rR, wR) = diskRates()
@@ -225,7 +229,30 @@ final class Sampler: ObservableObject {
         let v = a.filter { $0 > 5 && $0 < 130 }
         return v.isEmpty ? nil : v.reduce(0, +) / Double(v.count)
     }
-    private func smcAverage(_ keys: [String]) -> Double? { average(keys.map { nabiz_smc_read($0) }.filter { !$0.isNaN }) }
+    /// Her sensör için son iyi değer: tek okuma başarısız olursa 10 sn eski değeri kullan.
+    private var lastKey: [String: (Double, Date)] = [:]
+    private var cpuSmooth: Double?
+    private var gpuSmooth: Double?
+    @Published var rawCPUTemp: Double?
+
+    private func smcAverage(_ keys: [String]) -> Double? {
+        let now = Date()
+        let vals: [Double] = keys.compactMap { k in
+            let v = nabiz_smc_read(k)
+            if !v.isNaN, v > 5, v < 130 { lastKey[k] = (v, now); return v }
+            if let (old, t) = lastKey[k], now.timeIntervalSince(t) < 10 { return old }
+            return nil
+        }
+        return average(vals)
+    }
+
+    /// Üstel ortalama: 2 sn'lik ölçümde ~10 sn zaman sabiti.
+    private func smooth(_ state: inout Double?, _ raw: Double?) -> Double? {
+        guard let raw else { return state }
+        let next = state.map { $0 + 0.2 * (raw - $0) } ?? raw
+        state = next
+        return next
+    }
 
     private func hidTemps() -> [(String, Double)] {
         var buf = [nabiz_hid_temp](repeating: nabiz_hid_temp(), count: 96)

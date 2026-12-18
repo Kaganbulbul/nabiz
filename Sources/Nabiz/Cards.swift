@@ -108,6 +108,10 @@ struct CardView: View {
                     }
                 }
             }
+            if let r = s.rawCPUTemp, let t = l?.cpuTemp {
+                Text(String(format: "Gösterilen: son ~10 sn ortalaması · anlık çip %.0f° (%.0f° fark)", r, abs(r - t)))
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
             let t = l?.cpuTemp
             Verdict(level: Level.temp(t), text: t == nil ? "Sıcaklık okunamadı" :
                         (Level.temp(t) == .calm ? "Serin · 70° altı normal" : (Level.temp(t) == .busy ? "Isınıyor · ağır iş normal" : "Çok sıcak · Mac kendini yavaşlatabilir")))

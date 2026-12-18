@@ -83,6 +83,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 // Test modu: `Nabiz --snapshot dosya.png [--scenario id] [--edit]`
 // 20 sn ölçer, paneli açık + koyu PNG olarak kaydeder. Ayarları değiştirmez.
 let args = CommandLine.arguments
+if args.contains("--log-temps") {
+    let sampler = Sampler()
+    for _ in 0..<20 {
+        RunLoop.main.run(until: Date().addingTimeInterval(2))
+        print(String(format: "ham %.1f  gösterilen %.1f", sampler.rawCPUTemp ?? -1, sampler.latest?.cpuTemp ?? -1))
+        fflush(stdout)
+    }
+    exit(0)
+}
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     let path = args[i + 1]
     let sampler = Sampler()
