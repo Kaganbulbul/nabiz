@@ -200,7 +200,9 @@ final class Sampler: ObservableObject {
         // Kaynak açılışta bir kez seçilir; SMC ve HID ölçekleri (~15° fark) asla karıştırılmaz.
         let cpuRaw = cpuKeys.isEmpty ? average(hid.filter { $0.0.contains("tdie") }.map(\.1)) : smcAverage(cpuKeys)
         let gpuRaw = smcAverage(gpuKeys)
-        hottest = hotKeys.compactMap { k -> Double? in let v = nabiz_smc_read(k); return v > 5 && v < 130 ? v : nil }.max()
+        // Stats'in "Hottest CPU"su: ortalamayla aynı sensörlerin en yükseği, aynı yumuşatmayla.
+        let hotRaw = cpuKeys.compactMap { k -> Double? in let v = lastKey[k]?.0; return v }.max()
+        hottest = smooth(&hotSmooth, hotRaw)
         let cpuT = smooth(&cpuSmooth, cpuRaw)
         let gpuT = smooth(&gpuSmooth, gpuRaw)
         rawCPUTemp = cpuRaw
@@ -258,6 +260,7 @@ final class Sampler: ObservableObject {
     private var lastKey: [String: (Double, Date)] = [:]
     private var cpuSmooth: Double?
     private var gpuSmooth: Double?
+    private var hotSmooth: Double?
     @Published var rawCPUTemp: Double?
     @Published var hottest: Double?
 
@@ -525,7 +528,7 @@ final class Sampler: ObservableObject {
         guard topTask == nil else { return }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/top")
-        task.arguments = ["-l", "0", "-s", "3", "-n", "300", "-o", "cpu", "-stats", "pid,cpu,mem,command"]
+        task.arguments = ["-l", "0", "-s", "4", "-n", "300", "-o", "cpu", "-stats", "pid,cpu,mem,command"]
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
@@ -533,7 +536,10 @@ final class Sampler: ObservableObject {
             let chunk = String(decoding: h.availableData, as: UTF8.self)
             DispatchQueue.main.async { self?.consumeTop(chunk) }
         }
-        task.terminationHandler = { _ in pipe.fileHandleForReading.readabilityHandler = nil }
+        task.terminationHandler = { [weak self] t in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            DispatchQueue.main.async { if self?.topTask === t { self?.topTask = nil } } // kendiliğinden ölürse yeniden başlar
+        }
         topBlocks = 0; topRows = []; topBuffer = ""
         guard (try? task.run()) != nil else { return }
         topTask = task

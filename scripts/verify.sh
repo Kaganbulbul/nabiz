@@ -12,7 +12,12 @@ NP=$!
 top -l $((S/3+1)) -s 3 -n 0 > "$T/top.txt" 2>/dev/null &
 iostat -d -K -c $((S/3+1)) -w 3 disk0 > "$T/iostat.txt" 2>/dev/null &
 # Sistem yükü: pil göstergesinin PowerTelemetryData.SystemLoad (mW). V×A seyrek güncellenir, kullanılmaz.
-for i in 1 2 3; do ioreg -rn AppleSmartBattery | grep -o '"SystemLoad"=[0-9]*' | head -1 | cut -d= -f2 >> "$T/batw.txt"; sleep $((S/3)); done
+for i in 1 2 3; do
+  ioreg -rn AppleSmartBattery | grep -o '"SystemLoad"=[0-9]*' | head -1 | cut -d= -f2 >> "$T/batw.txt"
+  ioreg -r -c IOAccelerator | grep -o '"Device Utilization %"=[0-9]*' | head -1 | cut -d= -f2 >> "$T/gpu.txt"
+  sysctl -n kern.memorystatus_vm_pressure_level >> "$T/press.txt"
+  sleep $((S/3))
+done
 wait $NP
 read IN1 OUT1 < <(netstat -ibn -I en0 | awk 'NR==2{print $7,$10}')
 D1=$(python3 -c 'import time;print(time.time())')
@@ -28,11 +33,11 @@ PS=$(pagesize)
 row "RAM kullanılan GB" "$(N ram_used_gb)" "$(vm_stat | awk -v p=$PS '/Anonymous/{a=$3}/purgeable/{if($0~/Pages purgeable/)pu=$3}/wired down/{w=$4}/occupied by compressor/{c=$5} END{printf "%.2f (AM formülü, vm_stat)", (a-pu+w+c)*p/1073741824}')"
 row "  · top PhysMem used" "" "$(top -l 1 -n 0 | awk '/PhysMem/{print $2" (wired "$4" compr "$6")"}')"
 row "Takas (swap) GB" "$(N swap_gb)" "$(sysctl -n vm.swapusage | awk '{print $6" used"}')"
-row "Bellek baskısı (1/2/4)" "$(N pressure)" "$(sysctl -n kern.memorystatus_vm_pressure_level) (sysctl)"
+row "Bellek baskısı (1/2/4)" "$(N pressure)" "$(tr '\n' ' ' < $T/press.txt)(sysctl, pencere içinde)"
 row "Disk okuma+yazma MB/s" "$(python3 -c "print(round($(N disk_r_MBs)+$(N disk_w_MBs),2))")" "$(awk 'NR>3{s+=$3;n++} END{printf "%.2f (iostat disk0)", n?s*1.048576/n:0}' $T/iostat.txt)"
 row "Ağ indirme kB/s" "$(N net_in_kBs)" "$(python3 -c "print(round(($IN1-$IN0)/$DT/1000,1), '(netstat en0)')")"
 row "Ağ yükleme kB/s" "$(N net_out_kBs)" "$(python3 -c "print(round(($OUT1-$OUT0)/$DT/1000,1), '(netstat en0)')")"
-row "Ekran kartı %" "$(N gpu)" "$(ioreg -r -c IOAccelerator | grep -o '"Device Utilization %"=[0-9]*' | head -1 | cut -d= -f2) (ioreg)"
+row "Ekran kartı %" "$(N gpu)" "$(awk '{s+=$1;n++} END{printf "%.1f (ioreg, 3 ölçüm ort.)", s/n}' $T/gpu.txt)"
 row "Güç W (sistem)" "$(N power)" "$(awk '{s+=$1;n++} END{printf "%.2f (SystemLoad, pil göstergesi)", s/n/1000}' $T/batw.txt)"
 row "Pil %" "$(N bat_pct)" "$(pmset -g batt | grep -o '[0-9]*%' | head -1) (pmset)"
 row "Pil kalan dk" "$(N bat_minutes)" "$(pmset -g batt | grep -o '[0-9]*:[0-9]* remaining' | head -1) (pmset)"

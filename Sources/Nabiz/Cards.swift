@@ -109,7 +109,7 @@ struct CardView: View {
                 }
             }
             if let h = s.hottest {
-                Text(String(format: "İşlemci = %@ · en sıcak çekirdek noktası %.0f°", s.cpuSource, h))
+                Text(String(format: "İşlemci = %@ · en sıcağı %.0f°", s.cpuSource, h))
                     .font(.caption2).foregroundStyle(.secondary)
             }
             let t = l?.cpuTemp
