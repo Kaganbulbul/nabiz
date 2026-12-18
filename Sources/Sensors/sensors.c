@@ -4,6 +4,12 @@
 #include <IOKit/hidsystem/IOHIDServiceClient.h>
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
+#include <sys/sysctl.h>
+#include <sys/socket.h>
+#include <net/if.h>
+#include <net/route.h>
+#include <net/if_dl.h>
 
 // ---------- SMC ----------
 typedef struct { char major, minor, build, reserved; uint16_t release; } smc_vers;
@@ -48,6 +54,56 @@ double nabiz_smc_read(const char *key) {
     if (type == k4("ui8 ")) return out.bytes[0];
     if (type == k4("ui16")) return (out.bytes[0] << 8) | out.bytes[1];
     return NAN;
+}
+
+int nabiz_smc_keys(const char *prefix, char (*out)[5], int max) {
+    if (!g_conn) return 0;
+    smc_data in, o;
+    memset(&in, 0, sizeof in); memset(&o, 0, sizeof o);
+    in.key = k4("#KEY"); in.data8 = 9;
+    if (smc_call(&in, &o) || o.result) return 0;
+    uint32_t sz = o.keyInfo.dataSize;
+    memset(&in, 0, sizeof in); memset(&o, 0, sizeof o);
+    in.key = k4("#KEY"); in.keyInfo.dataSize = sz; in.data8 = 5;
+    if (smc_call(&in, &o) || o.result) return 0;
+    uint32_t n = ((uint32_t)o.bytes[0] << 24) | ((uint32_t)o.bytes[1] << 16) | ((uint32_t)o.bytes[2] << 8) | o.bytes[3];
+    size_t plen = strlen(prefix);
+    int c = 0;
+    for (uint32_t i = 0; i < n && c < max; i++) {
+        memset(&in, 0, sizeof in); memset(&o, 0, sizeof o);
+        in.data8 = 8; in.data32 = i; // key at index
+        if (smc_call(&in, &o) || o.result) continue;
+        char k[5] = { (char)(o.key >> 24), (char)(o.key >> 16), (char)(o.key >> 8), (char)o.key, 0 };
+        if (strncmp(k, prefix, plen) != 0) continue;
+        if (isnan(nabiz_smc_read(k))) continue;
+        memcpy(out[c++], k, 5);
+    }
+    return c;
+}
+
+int nabiz_net_bytes(uint64_t *in, uint64_t *out) {
+    int mib[6] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
+    size_t len = 0;
+    if (sysctl(mib, 6, NULL, &len, NULL, 0) < 0) return -1;
+    char *buf = malloc(len);
+    if (!buf) return -1;
+    if (sysctl(mib, 6, buf, &len, NULL, 0) < 0) { free(buf); return -1; }
+    uint64_t i = 0, o = 0;
+    for (char *p = buf; p < buf + len; ) {
+        struct if_msghdr *ifm = (struct if_msghdr *)p;
+        if (ifm->ifm_msglen == 0) break;
+        if (ifm->ifm_type == RTM_IFINFO2) {
+            struct if_msghdr2 *m2 = (struct if_msghdr2 *)p;
+            struct sockaddr_dl *sdl = (struct sockaddr_dl *)(m2 + 1);
+            char name[IFNAMSIZ + 1] = {0};
+            memcpy(name, sdl->sdl_data, sdl->sdl_nlen < IFNAMSIZ ? sdl->sdl_nlen : IFNAMSIZ);
+            if (strncmp(name, "en", 2) == 0) { i += m2->ifm_data.ifi_ibytes; o += m2->ifm_data.ifi_obytes; }
+        }
+        p += ifm->ifm_msglen;
+    }
+    free(buf);
+    *in = i; *out = o;
+    return 0;
 }
 
 // ---------- HID temperature sensors (private but stable API) ----------

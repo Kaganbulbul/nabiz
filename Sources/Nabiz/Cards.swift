@@ -108,8 +108,8 @@ struct CardView: View {
                     }
                 }
             }
-            if let r = s.rawCPUTemp, let t = l?.cpuTemp {
-                Text(String(format: "Gösterilen: son ~10 sn ortalaması · anlık çip %.0f° (%.0f° fark)", r, abs(r - t)))
+            if let h = s.hottest {
+                Text(String(format: "İşlemci = %@ · en sıcak çekirdek noktası %.0f°", s.cpuSource, h))
                     .font(.caption2).foregroundStyle(.secondary)
             }
             let t = l?.cpuTemp

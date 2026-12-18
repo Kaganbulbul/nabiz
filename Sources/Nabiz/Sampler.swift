@@ -131,7 +131,10 @@ final class Sampler: ObservableObject {
     @Published var totalOut: Double = 0
 
     /// Panel açıkken pahalı ölçümler (süreç listeleri, nettop) çalışır.
-    var panelOpen = false { didSet { if panelOpen && !oldValue { refreshHeavy(force: true) } } }
+    var panelOpen = false { didSet {
+        if panelOpen && !oldValue { refreshHeavy(force: true) }
+        if !panelOpen { stopTop() }
+    } }
     /// Hangi kartlar açık: pahalı ölçüm yalnız gerekiyorsa yapılır.
     var wants: (Set<String>) -> Bool = { _ in true }
 
@@ -153,11 +156,17 @@ final class Sampler: ObservableObject {
         var v: Int32 = 0; var s = MemoryLayout<Int32>.size
         return sysctlbyname("hw.perflevel1.logicalcpu", &v, &s, nil, 0) == 0 ? Int(v) : 0
     }()
-    private let cpuKeys = ["Tp01", "Tp05", "Tp09", "Tp0D", "Tp0V", "Tp0Y", "Tp0b", "Tp0e", "Tp0f", "Tp0j"]
-    private let gpuKeys = ["Tg0G", "Tg0H", "Tg1U", "Tg1k", "Tg0K", "Tg0L", "Tg0d", "Tg0e", "Tg0j", "Tg0f"]
+    /// Stats'in M3 listesi (Modules/Sensors/values.swift). Bu Mac'te var olanlar açılışta seçilir.
+    private static let statsCPU = ["Te05", "Te0L", "Te0P", "Te0S", "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D", "Tf0E", "Tf44", "Tf49", "Tf4A", "Tf4B", "Tf4D", "Tf4E"]
+    private static let statsGPU = ["Tf14", "Tf18", "Tf19", "Tf1A", "Tf24", "Tf28", "Tf29", "Tf2A"]
+    private(set) var cpuKeys: [String] = []
+    private(set) var hotKeys: [String] = []   // çekirdek başı Tp sensörleri: en sıcak nokta
+    private(set) var gpuKeys: [String] = []
+    private(set) var cpuSource = "–"
 
     init() {
         _ = nabiz_smc_open()
+        discoverSensors()
         var tv = timeval(); var s = MemoryLayout<timeval>.size
         if sysctlbyname("kern.boottime", &tv, &s, nil, 0) == 0 { bootDate = Date(timeIntervalSince1970: TimeInterval(tv.tv_sec)) }
         pathMonitor.pathUpdateHandler = { [weak self] p in
@@ -169,13 +178,29 @@ final class Sampler: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in self?.sample() }
     }
 
+    private func discoverSensors() {
+        var buf = [(CChar, CChar, CChar, CChar, CChar)](repeating: (0, 0, 0, 0, 0), count: 512)
+        let n = Int(nabiz_smc_keys("T", &buf, 512))
+        let all: [String] = (0..<n).map { i in withUnsafeBytes(of: buf[i]) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) } }
+        let live = all.filter { let v = nabiz_smc_read($0); return v > 5 && v < 130 }
+        cpuKeys = Self.statsCPU.filter(live.contains)
+        cpuSource = "Stats ile aynı sensörler (\(cpuKeys.count))"
+        if cpuKeys.isEmpty { cpuKeys = live.filter { $0.hasPrefix("Te") || $0.hasPrefix("Tp") }; cpuSource = "SMC çekirdek sensörleri (\(cpuKeys.count))" }
+        hotKeys = live.filter { $0.hasPrefix("Tp") }
+        gpuKeys = Self.statsGPU.filter(live.contains)
+        if gpuKeys.isEmpty { gpuKeys = live.filter { $0.hasPrefix("Tg") } }
+        if cpuKeys.isEmpty { cpuSource = "HID (PMU)" }
+    }
+
     private func sample() {
         tick += 1
         let cpu = cpuUsage()
         let hid = hidTemps()
         // Ham çip sıcaklığı saniyeler içinde 10-15° oynar; ekrana ~10 sn'lik yumuşatılmış değer gider.
-        let cpuRaw = smcAverage(cpuKeys) ?? average(hid.filter { $0.0.contains("tdie") }.map(\.1))
+        // Kaynak açılışta bir kez seçilir; SMC ve HID ölçekleri (~15° fark) asla karıştırılmaz.
+        let cpuRaw = cpuKeys.isEmpty ? average(hid.filter { $0.0.contains("tdie") }.map(\.1)) : smcAverage(cpuKeys)
         let gpuRaw = smcAverage(gpuKeys)
+        hottest = hotKeys.compactMap { k -> Double? in let v = nabiz_smc_read(k); return v > 5 && v < 130 ? v : nil }.max()
         let cpuT = smooth(&cpuSmooth, cpuRaw)
         let gpuT = smooth(&gpuSmooth, gpuRaw)
         rawCPUTemp = cpuRaw
@@ -213,7 +238,7 @@ final class Sampler: ObservableObject {
         let now = Date()
         if force || now.timeIntervalSince(lastHeavy) >= 4 {
             lastHeavy = now
-            if wants(["kimYoruyor", "bellek"]) { topProcesses() }
+            if wants(["kimYoruyor", "bellek"]) { topProcesses() } else { stopTop() }
             if wants(["disk"]) { diskProcesses() }
         }
         if wants(["ag"]) && !nettopRunning && (force || now.timeIntervalSince(lastNettop) >= 10) {
@@ -234,6 +259,7 @@ final class Sampler: ObservableObject {
     private var cpuSmooth: Double?
     private var gpuSmooth: Double?
     @Published var rawCPUTemp: Double?
+    @Published var hottest: Double?
 
     private func smcAverage(_ keys: [String]) -> Double? {
         let now = Date()
@@ -246,10 +272,10 @@ final class Sampler: ObservableObject {
         return average(vals)
     }
 
-    /// Üstel ortalama: 2 sn'lik ölçümde ~10 sn zaman sabiti.
+    /// Hafif üstel ortalama: 2 sn'lik ölçümde ~4 sn zaman sabiti (Stats hiç yumuşatmıyor).
     private func smooth(_ state: inout Double?, _ raw: Double?) -> Double? {
         guard let raw else { return state }
-        let next = state.map { $0 + 0.2 * (raw - $0) } ?? raw
+        let next = state.map { $0 + 0.5 * (raw - $0) } ?? raw
         state = next
         return next
     }
@@ -333,20 +359,10 @@ final class Sampler: ObservableObject {
         return min(100, m.used / ramTotalGB * 100)
     }
 
+    /// 64 bit sayaçlar (if_data 32 bit, 4 GB'ta sarıyordu), yalnız fiziksel arayüzler (en*): VPN tünelleri ve AirDrop çift sayılmaz.
     private func netRates() -> (Double, Double) {
-        var ifap: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifap) == 0, let first = ifap else { return (0, 0) }
-        defer { freeifaddrs(ifap) }
         var inB: UInt64 = 0, outB: UInt64 = 0
-        var p: UnsafeMutablePointer<ifaddrs>? = first
-        while let a = p {
-            let name = String(cString: a.pointee.ifa_name)
-            if a.pointee.ifa_addr?.pointee.sa_family == UInt8(AF_LINK), !name.hasPrefix("lo"),
-               let data = a.pointee.ifa_data?.assumingMemoryBound(to: if_data.self) {
-                inB += UInt64(data.pointee.ifi_ibytes); outB += UInt64(data.pointee.ifi_obytes)
-            }
-            p = a.pointee.ifa_next
-        }
+        guard nabiz_net_bytes(&inB, &outB) == 0 else { return (0, 0) }
         let now = Date()
         defer { prevNet = (inB, outB, now) }
         guard let pr = prevNet else { return (0, 0) }
@@ -498,26 +514,64 @@ final class Sampler: ObservableObject {
 
     // MARK: - Süreçler (yalnız panel açıkken)
 
+    /// Aktivite Monitörü ile aynı yöntem: `top` (root yetkili, tüm süreçler), anlık %CPU ve bellek ayak izi.
+    /// Panel açıkken tek bir `top -l 0 -s 3` akışı çalışır; panel kapanınca durur.
+    private var topTask: Process?
+    private var topBuffer = ""
+    private var topRows: [ProcInfo] = []
+    private var topBlocks = 0
+
     private func topProcesses() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/bin/ps")
-            task.arguments = ["-Aceo", "pid=,pcpu=,rss=,comm="]
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = FileHandle.nullDevice
-            guard (try? task.run()) != nil else { return }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            let all: [ProcInfo] = String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { line in
-                let parts = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
-                guard parts.count == 4, let pid = Int(parts[0]), let c = Double(parts[1]), let rss = Double(parts[2]) else { return nil }
-                return ProcInfo(id: pid, name: String(parts[3]), cpu: c, memMB: rss / 1024)
-            }
-            let byCPU = Array(all.sorted { $0.cpu > $1.cpu }.prefix(7))
-            let byMem = Array(all.sorted { $0.memMB > $1.memMB }.prefix(7))
-            DispatchQueue.main.async { self?.procs = byCPU; self?.memProcs = byMem }
+        guard topTask == nil else { return }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/top")
+        task.arguments = ["-l", "0", "-s", "3", "-n", "300", "-o", "cpu", "-stats", "pid,cpu,mem,command"]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let chunk = String(decoding: h.availableData, as: UTF8.self)
+            DispatchQueue.main.async { self?.consumeTop(chunk) }
         }
+        task.terminationHandler = { _ in pipe.fileHandleForReading.readabilityHandler = nil }
+        topBlocks = 0; topRows = []; topBuffer = ""
+        guard (try? task.run()) != nil else { return }
+        topTask = task
+    }
+
+    func stopTop() {
+        topTask?.terminate()
+        topTask = nil
+    }
+
+    private func consumeTop(_ chunk: String) {
+        topBuffer += chunk
+        while let nl = topBuffer.firstIndex(of: "\n") {
+            let line = String(topBuffer[..<nl]); topBuffer.removeSubrange(...nl)
+            if line.hasPrefix("Processes:") {
+                topBlocks += 1
+                if topBlocks > 2, !topRows.isEmpty { publishTop(topRows) } // ilk blok %CPU'yu 0 verir
+                topRows = []
+                continue
+            }
+            let f = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
+            guard f.count == 4, let pid = Int(f[0]), let c = Double(f[1]), let mem = Self.topMem(String(f[2])) else { continue }
+            var nb = [CChar](repeating: 0, count: 256)
+            let full = proc_name(Int32(pid), &nb, 256) > 0 ? String(cString: nb) : f[3].trimmingCharacters(in: .whitespaces)
+            topRows.append(ProcInfo(id: pid, name: full, cpu: c, memMB: mem))
+        }
+    }
+
+    private func publishTop(_ all: [ProcInfo]) {
+        procs = Array(all.sorted { $0.cpu > $1.cpu }.prefix(7))
+        memProcs = Array(all.sorted { $0.memMB > $1.memMB }.prefix(7))
+    }
+
+    /// "3817M+", "8929K", "2G-" → MB
+    static func topMem(_ s: String) -> Double? {
+        var t = s; while let l = t.last, l == "+" || l == "-" { t.removeLast() }
+        guard let u = t.last, let v = Double(t.dropLast()) else { return Double(t).map { $0 / 1_048_576 } }
+        switch u { case "K": return v / 1024; case "M": return v; case "G": return v * 1024; case "B": return v / 1_048_576; default: return nil }
     }
 
     private func diskProcesses() {

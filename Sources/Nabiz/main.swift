@@ -83,13 +83,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 // Test modu: `Nabiz --snapshot dosya.png [--scenario id] [--edit]`
 // 20 sn ölçer, paneli açık + koyu PNG olarak kaydeder. Ayarları değiştirmez.
 let args = CommandLine.arguments
-if args.contains("--log-temps") {
+if let i = args.firstIndex(of: "--verify") {
+    // Doğrulama: Nabız'ın kendi kod yoluyla N sn ölç, ortalamaları yaz (scripts/verify.sh referanslarla karşılaştırır).
+    let secs = Double(args.dropFirst(i + 1).first ?? "12") ?? 12
     let sampler = Sampler()
-    for _ in 0..<20 {
-        RunLoop.main.run(until: Date().addingTimeInterval(2))
-        print(String(format: "ham %.1f  gösterilen %.1f", sampler.rawCPUTemp ?? -1, sampler.latest?.cpuTemp ?? -1))
-        fflush(stdout)
-    }
+    sampler.wants = { _ in true }
+    sampler.panelOpen = true
+    let t0 = Date()
+    RunLoop.main.run(until: t0.addingTimeInterval(secs))
+    let w = sampler.samples.filter { $0.date > t0 }
+    func m(_ f: (Sample) -> Double?) -> Double { let v = w.compactMap(f); return v.isEmpty ? .nan : v.reduce(0, +) / Double(v.count) }
+    let b = sampler.battery
+    var out: [(String, String)] = [
+        ("samples", "\(w.count)"),
+        ("cpu", String(format: "%.1f", m { $0.cpu })),
+        ("cpu_temp", String(format: "%.1f", m { $0.cpuTemp })),
+        ("cpu_source", sampler.cpuSource), ("cpu_keys", sampler.cpuKeys.joined(separator: ",")),
+        ("gpu_keys", sampler.gpuKeys.joined(separator: ",")),
+        ("cpu_temp_series", w.compactMap(\.cpuTemp).map { String(format: "%.1f", $0) }.joined(separator: " ")),
+        ("hottest", String(format: "%.1f", sampler.hottest ?? .nan)),
+        ("gpu_temp", String(format: "%.1f", m { $0.gpuTemp })),
+        ("gpu", String(format: "%.1f", m { $0.gpu })),
+        ("power", String(format: "%.2f", m { $0.power })),
+        ("ram_used_gb", String(format: "%.2f", sampler.mem.used)),
+        ("ram_app_gb", String(format: "%.2f", sampler.mem.app)), ("ram_wired_gb", String(format: "%.2f", sampler.mem.wired)),
+        ("ram_comp_gb", String(format: "%.2f", sampler.mem.compressed)),
+        ("swap_gb", String(format: "%.2f", sampler.swapGB)), ("pressure", "\(sampler.pressure)"),
+        ("net_in_kBs", String(format: "%.1f", m { $0.netIn } / 1000)), ("net_out_kBs", String(format: "%.1f", m { $0.netOut } / 1000)),
+        ("disk_r_MBs", String(format: "%.2f", m { $0.diskRead } / 1_000_000)), ("disk_w_MBs", String(format: "%.2f", m { $0.diskWrite } / 1_000_000)),
+        ("load1", String(format: "%.2f", sampler.load.0)),
+        ("bat_pct", "\(b.percent)"), ("bat_cycles", "\(b.cycles ?? -1)"), ("bat_health", "\(b.health ?? -1)"),
+        ("bat_cond", b.condition ?? "–"), ("bat_watts", String(format: "%.2f", b.watts ?? .nan)), ("bat_temp", String(format: "%.1f", b.temp ?? .nan)),
+        ("bat_minutes", "\(b.minutesLeft ?? -1)"), ("on_ac", "\(b.onAC)"),
+        ("fans", sampler.fans.map { String(format: "%.0f", $0.rpm) }.joined(separator: ",")),
+        ("bt", sampler.bluetooth.map { "\($0.id)=\($0.percent)" }.joined(separator: ";")),
+        ("temps", sampler.temps.map { String(format: "%@=%.1f", $0.0, $0.1) }.joined(separator: ";")),
+    ]
+    for v in sampler.volumes { out.append(("vol", String(format: "%@ free=%.1fGB total=%.1fGB", v.name, v.freeGB, v.totalGB))) }
+    out.append(("top_cpu", sampler.procs.prefix(5).map { String(format: "%@=%.1f", $0.name, $0.cpu) }.joined(separator: ";")))
+    out.append(("top_mem", sampler.memProcs.prefix(5).map { String(format: "%@=%.0fMB", $0.name, $0.memMB) }.joined(separator: ";")))
+    out.append(("top_disk", sampler.diskProcs.prefix(3).map { String(format: "%@=%.0fkB/s", $0.name, ($0.a + $0.b) / 1000) }.joined(separator: ";")))
+    out.append(("top_net", sampler.netProcs.prefix(3).map { String(format: "%@=%.0fkB/s", $0.name, ($0.a + $0.b) / 1000) }.joined(separator: ";")))
+    sampler.stopTop()
+    for (k, v) in out { print("\(k)\t\(v)") }
     exit(0)
 }
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
