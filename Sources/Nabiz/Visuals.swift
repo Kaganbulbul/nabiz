@@ -31,12 +31,14 @@ extension Level {
 
 // MARK: - Biçimlendirme
 
+private let tr = Locale(identifier: "tr_TR")
+func num(_ v: Double, _ digits: Int = 1) -> String { v.formatted(.number.precision(.fractionLength(digits)).locale(tr)) }
 func rate(_ bps: Double) -> String { bytes(bps) + "/s" }
 func bytes(_ b: Double) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"]
     var v = b, i = 0
     while v >= 1000 && i < units.count - 1 { v /= 1000; i += 1 }
-    return String(format: i == 0 ? "%.0f %@" : "%.1f %@", v, units[i])
+    return "\(num(v, i == 0 || v == v.rounded() ? 0 : 1)) \(units[i])"
 }
 func duration(_ minutes: Int) -> String { minutes >= 60 ? "\(minutes / 60) sa \(minutes % 60) dk" : "\(minutes) dk" }
 func pct(_ v: Double) -> String { String(format: "%%%.0f", v) }
@@ -55,10 +57,11 @@ struct Ring: View {
     var body: some View {
         VStack(spacing: 4) {
             ZStack {
-                Circle().stroke(Color.track, lineWidth: line)
-                Circle().trim(from: 0, to: min(1, max(0.001, value)))
+                Circle().inset(by: line / 2).stroke(Color.track, lineWidth: line)
+                Circle().inset(by: line / 2).trim(from: 0, to: min(1, max(0, value)))
                     .stroke(color, style: StrokeStyle(lineWidth: line, lineCap: .round))
                     .rotationEffect(.degrees(-90))
+                    .opacity(value > 0.005 ? 1 : 0)
                 Text(text).font(.system(size: size * 0.26, weight: .bold).monospacedDigit())
             }
             .frame(width: size, height: size)

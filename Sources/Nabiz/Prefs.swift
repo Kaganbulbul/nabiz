@@ -70,9 +70,9 @@ struct Scenario: Identifiable {
     static let all: [Scenario] = [
         Scenario(id: "gunluk", title: "Günlük", icon: "sun.max", note: "Genel durum",
                  cards: [.ozet, .kimYoruyor, .bellek, .pil, .ag], bar: [.sicaklik, .puan]),
-        Scenario(id: "render", title: "3D / Render", icon: "cube", note: "Blender, Astera",
+        Scenario(id: "render", title: "3D / Render", icon: "cube", note: "Blender ve 3D",
                  cards: [.ozet, .sicaklik, .gpu, .islemci, .guc, .fan, .kimYoruyor], bar: [.sicaklik, .gpu, .watt]),
-        Scenario(id: "video", title: "Video & AI", icon: "film", note: "Tenis videoları, modeller",
+        Scenario(id: "video", title: "Video & AI", icon: "film", note: "Video ve modeller",
                  cards: [.ozet, .sicaklik, .bellek, .disk, .kimYoruyor, .guc], bar: [.sicaklik, .ram, .puan]),
         Scenario(id: "kod", title: "Kodlama", icon: "chevron.left.forwardslash.chevron.right", note: "Claude, Codex, tarayıcı",
                  cards: [.ozet, .kimYoruyor, .bellek, .islemci, .ag], bar: [.cpu, .ram, .puan]),

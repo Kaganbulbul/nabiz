@@ -55,6 +55,7 @@ struct Volume: Identifiable {
     let freeGB: Double
     let totalGB: Double
     let ejectable: Bool
+    let readOnly: Bool
 }
 
 struct Fan: Identifiable {
@@ -81,6 +82,7 @@ struct BatteryInfo {
     var condition: String? = nil
     var temp: Double? = nil
     var watts: Double? = nil  // + şarj oluyor, - boşalıyor
+    var draining: Bool { (watts ?? 0) < -0.5 }
     var adapterW: Int? = nil
 }
 
@@ -141,7 +143,7 @@ final class Sampler: ObservableObject {
     var latest: Sample? { samples.last }
     var rootDiskFree: Double { volumes.first(where: { $0.id.path == "/" })?.freeGB ?? 0 }
 
-    private var prevCores: [(UInt64, UInt64, UInt64)] = [] // user, system, total
+    private var prevCores: [(UInt32, UInt32, UInt32)] = [] // user, system, idle
     private var prevNet: (UInt64, UInt64, Date)?
     private var prevDisk: (UInt64, UInt64, Date)?
     private var prevProcIO: [Int32: (UInt64, UInt64)] = [:]
@@ -201,7 +203,7 @@ final class Sampler: ObservableObject {
         let cpuRaw = cpuKeys.isEmpty ? average(hid.filter { $0.0.contains("tdie") }.map(\.1)) : smcAverage(cpuKeys)
         let gpuRaw = smcAverage(gpuKeys)
         // Stats'in "Hottest CPU"su: ortalamayla aynı sensörlerin en yükseği, aynı yumuşatmayla.
-        let hotRaw = cpuKeys.compactMap { k -> Double? in let v = lastKey[k]?.0; return v }.max()
+        let hotRaw = cpuKeys.compactMap { k -> Double? in lastKey[k].flatMap { Date().timeIntervalSince($0.1) < 10 ? $0.0 : nil } }.max()
         hottest = smooth(&hotSmooth, hotRaw)
         let cpuT = smooth(&cpuSmooth, cpuRaw)
         let gpuT = smooth(&gpuSmooth, gpuRaw)
@@ -240,7 +242,7 @@ final class Sampler: ObservableObject {
         let now = Date()
         if force || now.timeIntervalSince(lastHeavy) >= 4 {
             lastHeavy = now
-            if wants(["kimYoruyor", "bellek"]) { topProcesses() } else { stopTop() }
+            if wants(["ozet", "kimYoruyor", "bellek"]) { topProcesses() } else { stopTop() }
             if wants(["disk"]) { diskProcesses() }
         }
         if wants(["ag"]) && !nettopRunning && (force || now.timeIntervalSince(lastNettop) >= 10) {
@@ -257,6 +259,7 @@ final class Sampler: ObservableObject {
         return v.isEmpty ? nil : v.reduce(0, +) / Double(v.count)
     }
     /// Her sensör için son iyi değer: tek okuma başarısız olursa 10 sn eski değeri kullan.
+    private(set) var cpuLive = 0
     private var lastKey: [String: (Double, Date)] = [:]
     private var cpuSmooth: Double?
     private var gpuSmooth: Double?
@@ -272,12 +275,14 @@ final class Sampler: ObservableObject {
             if let (old, t) = lastKey[k], now.timeIntervalSince(t) < 10 { return old }
             return nil
         }
+        if keys == cpuKeys { cpuLive = vals.count }
         return average(vals)
     }
 
     /// Hafif üstel ortalama: 2 sn'lik ölçümde ~4 sn zaman sabiti (Stats hiç yumuşatmıyor).
     private func smooth(_ state: inout Double?, _ raw: Double?) -> Double? {
-        guard let raw else { return state }
+        // smcAverage eski değeri zaten 10 sn tutuyor; o da yoksa gösterme.
+        guard let raw else { state = nil; return nil }
         let next = state.map { $0 + 0.5 * (raw - $0) } ?? raw
         state = next
         return next
@@ -306,12 +311,11 @@ final class Sampler: ObservableObject {
         var count: mach_msg_type_number_t = 0
         var ncpu: natural_t = 0
         guard host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &info, &count) == KERN_SUCCESS, let info else { return 0 }
-        var now: [(UInt64, UInt64, UInt64)] = []
+        var now: [(UInt32, UInt32, UInt32)] = []
         for i in 0..<Int(ncpu) {
             let b = Int(CPU_STATE_MAX) * i
-            let user = UInt64(info[b + Int(CPU_STATE_USER)]) + UInt64(info[b + Int(CPU_STATE_NICE)])
-            let sys = UInt64(info[b + Int(CPU_STATE_SYSTEM)]), idle = UInt64(info[b + Int(CPU_STATE_IDLE)])
-            now.append((user, sys, user + sys + idle))
+            func tick(_ state: Int32) -> UInt32 { UInt32(bitPattern: info[b + Int(state)]) }
+            now.append((tick(CPU_STATE_USER) &+ tick(CPU_STATE_NICE), tick(CPU_STATE_SYSTEM), tick(CPU_STATE_IDLE)))
         }
         vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), vm_size_t(Int(count) * MemoryLayout<integer_t>.stride))
         defer { prevCores = now }
@@ -319,7 +323,7 @@ final class Sampler: ObservableObject {
         var cs: [Core] = []
         var dU: UInt64 = 0, dS: UInt64 = 0, dT: UInt64 = 0
         for (i, (c, p)) in zip(now, prevCores).enumerated() {
-            let u = c.0 &- p.0, s = c.1 &- p.1, t = c.2 &- p.2
+            let u = UInt64(c.0 &- p.0), s = UInt64(c.1 &- p.1), t = u + s + UInt64(c.2 &- p.2)
             dU += u; dS += s; dT += t
             cs.append(Core(id: i, efficiency: i < eCount, usage: t > 0 ? Double(u + s) / Double(t) * 100 : 0))
         }
@@ -418,14 +422,16 @@ final class Sampler: ObservableObject {
     }
 
     private func diskSpace() {
-        let keys: [URLResourceKey] = [.volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeIsEjectableKey, .volumeIsBrowsableKey]
+        let keys: [URLResourceKey] = [.volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeIsEjectableKey, .volumeIsBrowsableKey, .volumeAvailableCapacityKey, .volumeIsReadOnlyKey]
         let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
         volumes = urls.compactMap { u in
             guard let v = try? u.resourceValues(forKeys: Set(keys)), v.volumeIsBrowsable ?? true,
                   let total = v.volumeTotalCapacity, total > 0 else { return nil }
-            let free = Double(v.volumeAvailableCapacityForImportantUsage ?? 0) / 1_000_000_000
+            let important = v.volumeAvailableCapacityForImportantUsage ?? 0
+            let free = Double(important > 0 ? important : Int64(v.volumeAvailableCapacity ?? 0)) / 1_000_000_000
             return Volume(id: u, name: u.path == "/" ? "Macintosh HD" : (v.volumeName ?? u.lastPathComponent),
-                          freeGB: free, totalGB: Double(total) / 1_000_000_000, ejectable: v.volumeIsEjectable ?? false)
+                          freeGB: free, totalGB: Double(total) / 1_000_000_000, ejectable: v.volumeIsEjectable ?? false,
+                          readOnly: u.path != "/" && (v.volumeIsReadOnly ?? false))
         }
     }
 
@@ -532,9 +538,9 @@ final class Sampler: ObservableObject {
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+        pipe.fileHandleForReading.readabilityHandler = { [weak self, weak task] h in
             let chunk = String(decoding: h.availableData, as: UTF8.self)
-            DispatchQueue.main.async { self?.consumeTop(chunk) }
+            DispatchQueue.main.async { if let task, self?.topTask === task { self?.consumeTop(chunk) } }
         }
         task.terminationHandler = { [weak self] t in
             pipe.fileHandleForReading.readabilityHandler = nil
@@ -548,6 +554,7 @@ final class Sampler: ObservableObject {
     func stopTop() {
         topTask?.terminate()
         topTask = nil
+        procs = []; memProcs = []
     }
 
     private func consumeTop(_ chunk: String) {
@@ -628,10 +635,20 @@ final class Sampler: ObservableObject {
                 let f = line.split(separator: ",", omittingEmptySubsequences: false)
                 guard f.count >= 3, let i = Double(f[1]), let o = Double(f[2]), i + o > 0 else { return nil }
                 let full = String(f[0])
-                let name = full.range(of: ".", options: .backwards).map { String(full[..<$0.lowerBound]) } ?? full
+                // nettop "ad.pid" verir ve adı 15 karakterde keser; tam adı pid'den al.
+                let dot = full.range(of: ".", options: .backwards)
+                var name = dot.map { String(full[..<$0.lowerBound]) } ?? full
+                if let dot, let pid = Int32(full[dot.upperBound...]) {
+                    var nb = [CChar](repeating: 0, count: 256)
+                    if proc_name(pid, &nb, 256) > 0 { name = String(cString: nb) }
+                }
                 return ProcRate(id: full, name: name, a: i, b: o)
             }
-            let top = Array(list.sorted { $0.a + $0.b > $1.a + $1.b }.prefix(5))
+            // Aynı adlı süreçler tek satır.
+            let merged = Dictionary(grouping: list, by: \.name).map { name, g in
+                ProcRate(id: name, name: name, a: g.reduce(0) { $0 + $1.a }, b: g.reduce(0) { $0 + $1.b })
+            }
+            let top = Array(merged.sorted { $0.a + $0.b > $1.a + $1.b }.prefix(5))
             DispatchQueue.main.async { self?.netProcs = top; self?.nettopRunning = false }
         }
     }

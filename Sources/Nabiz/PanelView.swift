@@ -15,7 +15,7 @@ func barText(_ s: Sampler, _ fields: [BarField]) -> String {
         case .puan: return "\(Int(l.score))"
         case .watt: return l.power.map { String(format: "%.0fW", $0) } ?? "–W"
         case .cpu: return String(format: "%.0f%%", l.cpu)
-        case .gpu: return String(format: "G%.0f%%", l.gpu ?? 0)
+        case .gpu: return l.gpu.map { String(format: "G%.0f%%", $0) } ?? "G–"
         case .ram: return String(format: "R%.0f%%", l.ram)
         case .ag: return "↓" + bytes(l.netIn).replacingOccurrences(of: " ", with: "")
         }
@@ -40,7 +40,10 @@ struct PanelView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-            if editing { EditView(s: s, prefs: prefs) } else { cards }
+            if !editing { cards }
+            else if scrollable {
+                ScrollView { EditView(s: s, prefs: prefs) }.frame(maxHeight: maxHeight - 60).fixedSize(horizontal: false, vertical: true)
+            } else { EditView(s: s, prefs: prefs) }
         }
         .padding(14)
         .frame(width: 440)
@@ -95,13 +98,13 @@ struct EditView: View {
                         let on = prefs.scenario == sc.id
                         Button { withAnimation { prefs.apply(sc) } } label: {
                             VStack(spacing: 4) {
-                                Image(systemName: sc.icon).font(.title3)
+                                Image(systemName: sc.icon).font(.title3).frame(height: 22)
                                 Text(sc.title).font(.caption.bold())
                                 Text(sc.note).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
                             }
                             .frame(maxWidth: .infinity).padding(.vertical, 8)
                             .background(RoundedRectangle(cornerRadius: 10).fill(on ? Color.s1.opacity(0.18) : Color.primary.opacity(0.05)))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(on ? Color.s1 : .clear, lineWidth: 2))
+                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(on ? Color.s1 : .clear, lineWidth: 2))
                         }
                         .buttonStyle(.plain)
                     }
@@ -123,8 +126,8 @@ struct EditView: View {
                             }
                             .buttonStyle(.plain)
                             if on {
-                                Button { withAnimation { prefs.move(k, by: -1) } } label: { Image(systemName: "chevron.up") }.buttonStyle(.borderless)
-                                Button { withAnimation { prefs.move(k, by: 1) } } label: { Image(systemName: "chevron.down") }.buttonStyle(.borderless)
+                                Button { withAnimation { prefs.move(k, by: -1) } } label: { Image(systemName: "chevron.up") }.buttonStyle(.borderless).disabled(prefs.visibleCards.first == k)
+                                Button { withAnimation { prefs.move(k, by: 1) } } label: { Image(systemName: "chevron.down") }.buttonStyle(.borderless).disabled(prefs.visibleCards.last == k)
                             }
                         }
                         .padding(.vertical, 4).padding(.horizontal, 8)
@@ -174,7 +177,7 @@ struct FlowChips<T: Identifiable & Hashable>: View {
                     }
                     .padding(.horizontal, 8).padding(.vertical, 5).frame(maxWidth: .infinity)
                     .background(Capsule().fill(on ? Color.s1.opacity(0.2) : Color.primary.opacity(0.05)))
-                    .overlay(Capsule().stroke(on ? Color.s1 : .clear, lineWidth: 1.5))
+                    .overlay(Capsule().strokeBorder(on ? Color.s1 : .clear, lineWidth: 1.5))
                 }
                 .buttonStyle(.plain)
             }
