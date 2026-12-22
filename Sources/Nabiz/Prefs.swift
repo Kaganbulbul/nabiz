@@ -58,7 +58,7 @@ enum BarField: String, CaseIterable, Identifiable {
     }
 }
 
-/// Kann'ın kullanım senaryolarına göre hazır kart setleri. Seçtikten sonra düzenlenebilir.
+/// Kullanım senaryolarına göre hazır kart setleri. Seçtikten sonra düzenlenebilir.
 struct Scenario: Identifiable {
     let id: String
     let title: String
