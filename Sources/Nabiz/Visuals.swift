@@ -40,6 +40,8 @@ func bytes(_ b: Double) -> String {
     while v >= 1000 && i < units.count - 1 { v /= 1000; i += 1 }
     return "\(num(v, i == 0 || v == v.rounded() ? 0 : 1)) \(units[i])"
 }
+/// Disk boyutu (GB girer): küçük disklerde "0 GB" yazmasın.
+func diskSize(_ gb: Double) -> String { gb < 1 ? "\(num(gb * 1000, 0)) MB" : "\(num(gb, gb < 10 ? 1 : 0)) GB" }
 func duration(_ minutes: Int) -> String { minutes >= 60 ? "\(minutes / 60) sa \(minutes % 60) dk" : "\(minutes) dk" }
 func pct(_ v: Double) -> String { String(format: "%%%.0f", v) }
 

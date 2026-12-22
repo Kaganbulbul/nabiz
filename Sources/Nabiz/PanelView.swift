@@ -28,10 +28,9 @@ struct PanelView: View {
     @ObservedObject var prefs: Prefs
     var scrollable = true
     @State var editing = false
-    @State private var range: Range = .fifteen
 
     private var window: [Sample] {
-        let from = Date().addingTimeInterval(-range.seconds)
+        let from = Date().addingTimeInterval(-prefs.range.seconds)
         return s.samples.filter { $0.date >= from }
     }
     private var maxHeight: CGFloat { (NSScreen.main?.visibleFrame.height ?? 900) - 40 }
@@ -57,7 +56,7 @@ struct PanelView: View {
             Text(sc.map { "· \($0.title)" } ?? "· Özel").font(.subheadline).foregroundStyle(.secondary)
             Spacer()
             if !editing && !prefs.visibleCards.filter(chartCards.contains).isEmpty {
-                Picker("", selection: $range) { ForEach(Range.allCases) { Text($0.rawValue).tag($0) } }
+                Picker("", selection: $prefs.range) { ForEach(Range.allCases) { Text($0.rawValue).tag($0) } }
                     .pickerStyle(.segmented).labelsHidden().frame(width: 150).controlSize(.small)
             }
             Button { withAnimation(.easeInOut(duration: 0.2)) { editing.toggle() } } label: {

@@ -124,6 +124,7 @@ final class Sampler: ObservableObject {
     @Published var swapGB: Double = 0
     @Published var pressure: Int = 1 // 1 normal, 2 uyarı, 4 kritik
     @Published var volumes: [Volume] = []
+    @Published var ejectError: String?
     @Published var fans: [Fan] = []
     @Published var bluetooth: [BTDevice] = []
     @Published var online = true
@@ -135,7 +136,12 @@ final class Sampler: ObservableObject {
     /// Panel açıkken pahalı ölçümler (süreç listeleri, nettop) çalışır.
     var panelOpen = false { didSet {
         if panelOpen && !oldValue { refreshHeavy(force: true) }
-        if !panelOpen { stopTop() }
+        if !panelOpen {
+            stopTop()
+            // Kapalı geçen süre ortalamaya girmesin, yeniden açılışta eski liste görünmesin.
+            prevProcIO = [:]; prevProcIODate = nil
+            diskProcs = []; netProcs = []
+        }
     } }
     /// Hangi kartlar açık: pahalı ölçüm yalnız gerekiyorsa yapılır.
     var wants: (Set<String>) -> Bool = { _ in true }
@@ -150,6 +156,7 @@ final class Sampler: ObservableObject {
     private var prevProcIODate: Date?
     private var timer: Timer?
     private var tick = 0
+    private var hid: [(String, Double)] = []
     private var lastHeavy = Date.distantPast
     private var lastNettop = Date.distantPast
     private var nettopRunning = false
@@ -176,6 +183,10 @@ final class Sampler: ObservableObject {
             DispatchQueue.main.async { self?.online = p.status == .satisfied; self?.linkType = type }
         }
         pathMonitor.start(queue: .global(qos: .utility))
+        // Takılan/çıkarılan disk 30 sn'lik turu beklemeden listeye yansısın.
+        for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.ejectError = nil; self?.diskSpace() }
+        }
         sample()
         timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in self?.sample() }
     }
@@ -197,7 +208,8 @@ final class Sampler: ObservableObject {
     private func sample() {
         tick += 1
         let cpu = cpuUsage()
-        let hid = hidTemps()
+        // SSD ve pil yavaş ısınır, HID okuması pahalı: SMC varken 10 sn'de bir yeter.
+        if cpuKeys.isEmpty || tick % 5 == 1 { hid = hidTemps() }
         // Ham çip sıcaklığı saniyeler içinde 10-15° oynar; ekrana ~10 sn'lik yumuşatılmış değer gider.
         // Kaynak açılışta bir kez seçilir; SMC ve HID ölçekleri (~15° fark) asla karıştırılmaz.
         let cpuRaw = cpuKeys.isEmpty ? average(hid.filter { $0.0.contains("tdie") }.map(\.1)) : smcAverage(cpuKeys)
@@ -524,7 +536,7 @@ final class Sampler: ObservableObject {
     // MARK: - Süreçler (yalnız panel açıkken)
 
     /// Aktivite Monitörü ile aynı yöntem: `top` (root yetkili, tüm süreçler), anlık %CPU ve bellek ayak izi.
-    /// Panel açıkken tek bir `top -l 0 -s 3` akışı çalışır; panel kapanınca durur.
+    /// Panel açıkken tek bir `top -l 0 -s 4` akışı çalışır; panel kapanınca durur.
     private var topTask: Process?
     private var topBuffer = ""
     private var topRows: [ProcInfo] = []
@@ -534,7 +546,8 @@ final class Sampler: ObservableObject {
         guard topTask == nil else { return }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/top")
-        task.arguments = ["-l", "0", "-s", "4", "-n", "300", "-o", "cpu", "-stats", "pid,cpu,mem,command"]
+        // -n verme: CPU'ya göre ilk N satır, boşta duran ama belleği dolduran süreçleri listeden düşürür.
+        task.arguments = ["-l", "0", "-s", "4", "-o", "cpu", "-stats", "pid,cpu,mem,command"]
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
@@ -649,13 +662,18 @@ final class Sampler: ObservableObject {
                 ProcRate(id: name, name: name, a: g.reduce(0) { $0 + $1.a }, b: g.reduce(0) { $0 + $1.b })
             }
             let top = Array(merged.sorted { $0.a + $0.b > $1.a + $1.b }.prefix(5))
-            DispatchQueue.main.async { self?.netProcs = top; self?.nettopRunning = false }
+            DispatchQueue.main.async { if self?.panelOpen == true { self?.netProcs = top }; self?.nettopRunning = false }
         }
     }
 
     func eject(_ v: Volume) {
-        try? NSWorkspace.shared.unmountAndEjectDevice(at: v.id)
-        diskSpace()
+        ejectError = nil
+        FileManager.default.unmountVolume(at: v.id, options: [.allPartitionsAndEjectDisk, .withoutUI]) { [weak self] err in
+            DispatchQueue.main.async {
+                if err != nil { self?.ejectError = "\(v.name) çıkarılamadı · bir uygulama kullanıyor olabilir" }
+                self?.diskSpace()
+            }
+        }
     }
 }
 

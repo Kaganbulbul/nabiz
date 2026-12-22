@@ -279,12 +279,13 @@ struct CardView: View {
                     HStack {
                         Text(v.name).font(.caption.bold())
                         Spacer()
-                        Text(v.readOnly ? "salt okunur · \(num(v.totalGB)) GB" : "\(num(v.freeGB, 0)) GB boş / \(num(v.totalGB, 0)) GB").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Text(v.readOnly ? "salt okunur · \(diskSize(v.totalGB))" : "\(diskSize(v.freeGB)) boş / \(diskSize(v.totalGB))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         if v.ejectable { Button { s.eject(v) } label: { Image(systemName: "eject.fill") }.buttonStyle(.borderless).help("Çıkar") }
                     }
                     Bar(value: 1 - free, color: v.readOnly ? .s1 : lvl.color, height: 7)
                 }
             }
+            if let e = s.ejectError { Verdict(level: .busy, text: e) }
             mirrored(a: \.diskRead, b: \.diskWrite, aName: "Okuma", bName: "Yazma")
             HStack(spacing: 10) {
                 Key(color: .s1, text: "Okuma \(rate(l?.diskRead ?? 0))")
