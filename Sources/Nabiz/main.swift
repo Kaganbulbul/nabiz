@@ -20,7 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.action = #selector(toggle)
         popover.behavior = .transient
         popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: PanelView(s: sampler, prefs: prefs))
+        let host = NSHostingController(rootView: PanelView(s: sampler, prefs: prefs))
+        host.sizingOptions = .preferredContentSize // kart ekleyip çıkarınca popover da boyutlansın
+        popover.contentViewController = host
         let p = prefs
         sampler.wants = { keys in !p.enabled.isDisjoint(with: keys.compactMap(CardKind.init(rawValue:))) }
         sampler.$samples.receive(on: RunLoop.main).sink { [weak self] _ in self?.updateTitle() }.store(in: &bag)
@@ -69,6 +71,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown { popover.performClose(nil) }
         else {
             sampler.panelOpen = true
+            // Gerçek boyutu göstermeden önce ver; yoksa 320×320 için konumlanıp sonradan sağa taşıyor.
+            if let v = popover.contentViewController?.view { popover.contentSize = v.fittingSize }
             popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
         }
