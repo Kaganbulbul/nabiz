@@ -25,7 +25,7 @@ struct CardView: View {
     let kind: CardKind
     @ObservedObject var s: Sampler
     let window: [Sample]
-    @State private var procMode = 0 // 0 işlemci, 1 bellek
+    @Binding var procMode: Int // 0 işlemci, 1 bellek
 
     var body: some View {
         switch kind {

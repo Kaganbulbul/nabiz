@@ -23,7 +23,7 @@ cd nabiz
 
 - Sıcaklık: SMC `Te*` / `Tf*` sensörleri, yoksa `Te*` / `Tp*`, o da yoksa HID `PMU tdie*`. Güç: SMC `PSTR`.
 - Yorgunluk puanı = CPU %40 + sıcaklık (40→95°) %40 + güç (5→35 W) %20.
-- Ölçümleri macOS araçlarıyla karşılaştırmak için: `swift build -c release && scripts/verify.sh`
+- Ölçümleri macOS araçlarıyla karşılaştırmak için: `swift build -c release && scripts/verify.sh` (güç karşılaştırması için `scripts/verify.sh 130`)
 - Panel görüntüsü: `.build/release/Nabiz --snapshot /yol/panel.png`
 - Apple'ın belgelenmemiş SMC / HID arayüzlerini kullanır; bir macOS güncellemesi bazı ölçümleri bozabilir.
 

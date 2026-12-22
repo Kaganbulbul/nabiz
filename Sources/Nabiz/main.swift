@@ -100,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.contentSize = host.view.fittingSize
             popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
             // Menü çubuğu gizliyken (tam ekran) simgenin yeri yok ve popover açılmaz: pencereye düş.
-            guard popover.isShown else { showWindow(); return }
+            guard popover.isShown else { popover.contentViewController = nil; showWindow(); return }
             popover.contentViewController?.view.window?.makeKey()
         }
     }

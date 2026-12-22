@@ -92,8 +92,9 @@ final class Prefs: ObservableObject {
     @Published var bar: [BarField] { didSet { save() } }
     @Published var scenario: String { didSet { save() } }
 
-    /// Grafik aralığı: panel kapanınca görünüm bırakıldığı için burada durur (kaydedilmez).
+    /// Panel kapanınca görünüm bırakıldığı için seçimler burada durur (kaydedilmez).
     @Published var range: Range = .fifteen
+    @Published var procMode = 0
 
     private let persist: Bool
 

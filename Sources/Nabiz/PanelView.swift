@@ -68,7 +68,7 @@ struct PanelView: View {
 
     @ViewBuilder private var cards: some View {
         let list = VStack(spacing: 10) {
-            ForEach(prefs.visibleCards) { k in CardView(kind: k, s: s, window: window) }
+            ForEach(prefs.visibleCards) { k in CardView(kind: k, s: s, window: window, procMode: $prefs.procMode) }
             if prefs.visibleCards.isEmpty {
                 Text("Hiç kart seçili değil. Sağ üstteki ayar düğmesinden ekle.").font(.caption).foregroundStyle(.secondary)
             }
